@@ -250,8 +250,10 @@ async function exportFullLog(btn) {{
   }}
 }}
 // ── 月報：指定月份、排除 Operation Tickets，只輸出月報需要的欄位 ──
+// 處理時間分三級：未滿 60 分 → < 1 hour；60～180 分 → 1-3 hours；超過 180 分 → > 3 hours
 function hoursBucket(min) {{
-  return '<' + Math.max(1, Math.ceil((Number(min) || 0) / 60)) + '小時';
+  const m = Number(min) || 0;
+  return m < 60 ? '< 1 hour' : m <= 180 ? '1-3 hours' : '> 3 hours';
 }}
 async function exportMonthlyReport(btn) {{
   const fy = document.getElementById('filterYear').value;
@@ -264,7 +266,7 @@ async function exportMonthlyReport(btn) {{
     .filter(l => (l.planStartDate || '').startsWith(ym + '-'))
     .filter(l => (l.summary || '').trim().toLowerCase() !== 'operation tickets')
     .sort((a, b) => a.planStartDate.localeCompare(b.planStartDate))
-    .map(l => [l.description, l.requestIssuer, l.itpm, l.planStartDate, 'Finished', 'Normal', hoursBucket(l.minutes)]);
+    .map(l => [l.description, l.requestIssuer, (l.planStartDate || '').slice(0, 10), 'normal', hoursBucket(l.minutes)]);
   if (rows.length === 0) {{ alert(ym + ' 沒有可匯出的紀錄'); return; }}
   const oldText = btn.textContent;
   btn.textContent = '匯出中...'; btn.disabled = true;
@@ -274,7 +276,7 @@ async function exportMonthlyReport(btn) {{
       method: 'POST',
       headers: {{ 'Content-Type': 'application/json' }},
       body: JSON.stringify({{ fileName, sheetName: ym,
-        headers: ['Description', 'Request Issuer', 'ITPM', '日期', 'Status', 'Priority', '耗時'], rows }})
+        headers: ['description', 'requester', 'create date', 'priority', 'processing time'], rows }})
     }});
     if (!res.ok) {{ alert('匯出失敗'); return; }}
     const blob = await res.blob();
