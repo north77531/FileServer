@@ -416,6 +416,20 @@ const logTable = initTable('log-table', {{
   }}
 }});
 if ('{linkFilter.Year}' || '{linkFilter.Month}' || '{linkFilter.Week}' || '{linkFilter.Date}' || initEpicName || initSummary || initModule || initIssuer) logTable.run();
+else {{
+  // 首次載入（沒有從 Dashboard 帶篩選）預設只看當月；當月尚無紀錄時補上選項
+  const now = new Date();
+  const setSel = (id, v, label) => {{
+    const sel = document.getElementById(id);
+    if (![...sel.options].some(o => o.value === v)) {{
+      const opt = document.createElement('option'); opt.value = v; opt.textContent = label; sel.appendChild(opt);
+    }}
+    sel.value = v;
+  }};
+  setSel('filterYear', String(now.getFullYear()), now.getFullYear() + ' 年');
+  setSel('filterMonth', String(now.getMonth() + 1), (now.getMonth() + 1) + ' 月');
+  logTable.run();
+}}
 </script>";
 
         ctx.Response.ContentType = "text/html; charset=utf-8";
