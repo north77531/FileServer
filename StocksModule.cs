@@ -41,6 +41,7 @@ public static class StocksModule
         app.MapGet("/api/stocks/info", GetStockInfo);
         app.MapGet("/api/stocks/holdings", GetHoldings);
         app.MapGet("/api/stocks/realized", GetRealized);
+        app.MapGet("/api/stocks/dividends/received", GetDividendsReceived);
         app.MapGet("/api/stocks/dividends/history", GetDividendsHistory);
         app.MapGet("/api/stocks/dividends/manual", GetDividendsManual);
         app.MapPost("/api/stocks/dividends/manual", SaveDividendManual);
@@ -477,6 +478,133 @@ public static class StocksModule
         return (holdings, sales);
     }
 
+    // ── 累計已領股利 ───────────────────────────────────────────────────────────
+    // 每一次除權息事件（FinMind TaiwanStockDividend 逐筆，不按年度加總），以除權息日前一天的持股計算應得股利
+    static readonly string DividendEventsFile = Path.Combine(DataDir, "dividend_events_cache.json");
+
+    public record DivEvent(string CashExDate, decimal Cash, string CashPayDate, string StockExDate, decimal Stock, string StockPayDate);
+    public sealed class DivEventsCache { public string FetchedAt { get; set; } = ""; public List<DivEvent> Events { get; set; } = []; }
+
+    static bool IsRealDate(string s) => s.Length >= 10 && !s.StartsWith("0000");
+
+    static async Task<List<DivEvent>?> FetchDividendEvents(string code, string startDate, IHttpClientFactory httpFactory)
+    {
+        try
+        {
+            var client = httpFactory.CreateClient("finmind");
+            var response = await client.GetStringAsync($"/api/v4/data?dataset=TaiwanStockDividend&data_id={code}&start_date={startDate}");
+            using var doc = JsonDocument.Parse(response);
+            if (!doc.RootElement.TryGetProperty("data", out var arr)) return null;
+            static string S(JsonElement e, string p) => e.TryGetProperty(p, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
+            static decimal D(JsonElement e, string p) => e.TryGetProperty(p, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetDecimal() : 0m;
+            var list = new List<DivEvent>();
+            foreach (var it in arr.EnumerateArray())
+            {
+                // 盈餘配發 + 法定盈餘公積／資本公積配發
+                var cash = D(it, "CashEarningsDistribution") + D(it, "CashStatutorySurplus");
+                var stock = D(it, "StockEarningsDistribution") + D(it, "StockStatutorySurplus");
+                if (cash == 0 && stock == 0) continue;
+                list.Add(new DivEvent(S(it, "CashExDividendTradingDate"), cash, S(it, "CashDividendPaymentDate"),
+                    S(it, "StockExDividendTradingDate"), stock, S(it, "StockDividendPaymentDate")));
+            }
+            return list;
+        }
+        catch { return null; }
+    }
+
+    // 某日（不含）之前的持股數（股）
+    static long SharesBefore(List<Trade> codeTrades, string date)
+    {
+        long shares = 0;
+        foreach (var t in codeTrades)
+        {
+            if (string.Compare(t.Date, date, StringComparison.Ordinal) >= 0) break;
+            if (t.TradeType == "現買" || t.TradeType == "配股") shares += t.Shares;
+            else if (t.TradeType == "現賣") shares = Math.Max(0, shares - t.Shares);
+        }
+        return shares;
+    }
+
+    static async Task<IResult> GetDividendsReceived(IHttpClientFactory httpFactory)
+    {
+        var trades = LoadTrades();
+        var today = DateTime.Today.ToString("yyyy-MM-dd");
+        var byCode = trades.GroupBy(t => t.StockCode)
+            .ToDictionary(g => g.Key, g => g.OrderBy(t => t.Date).ToList());
+
+        Dictionary<string, DivEventsCache> cache;
+        try { cache = File.Exists(DividendEventsFile) ? JsonSerializer.Deserialize<Dictionary<string, DivEventsCache>>(File.ReadAllText(DividendEventsFile), JsonOpts) ?? [] : []; }
+        catch { cache = []; }
+
+        var failed = new List<string>();
+        var changed = false;
+        var items = new List<object>();
+        long totalCash = 0, pendingCash = 0, totalStockShares = 0;
+        var byStock = new Dictionary<string, (string Name, long Cash, long StockShares)>();
+        var byYear = new SortedDictionary<string, long>();
+
+        foreach (var (code, list) in byCode)
+        {
+            var first = list[0].Date;
+            // 每天最多重抓一次（今年可能有新公告），抓不到時沿用舊快取
+            if (!cache.TryGetValue(code, out var c) || c.FetchedAt != today)
+            {
+                var startYear = int.TryParse(first[..Math.Min(4, first.Length)], out var y) ? y - 1 : 2000;
+                var fetched = await FetchDividendEvents(code, $"{startYear}-01-01", httpFactory);
+                if (fetched != null) { c = new DivEventsCache { FetchedAt = today, Events = fetched }; cache[code] = c; changed = true; }
+                else if (c == null) { failed.Add(code); continue; }
+            }
+
+            var name = list.Last().StockName;
+            foreach (var e in c!.Events)
+            {
+                long cashAmt = 0, stockShares = 0, sharesHeld = 0;
+                string exDate = "";
+                var pending = false;
+                if (e.Cash > 0 && IsRealDate(e.CashExDate) && string.Compare(e.CashExDate, today, StringComparison.Ordinal) <= 0)
+                {
+                    sharesHeld = SharesBefore(list, e.CashExDate);
+                    cashAmt = (long)Math.Floor(sharesHeld * e.Cash);
+                    exDate = e.CashExDate;
+                    pending = !IsRealDate(e.CashPayDate) || string.Compare(e.CashPayDate, today, StringComparison.Ordinal) > 0;
+                }
+                if (e.Stock > 0 && IsRealDate(e.StockExDate) && string.Compare(e.StockExDate, today, StringComparison.Ordinal) <= 0)
+                {
+                    var held = SharesBefore(list, e.StockExDate);
+                    stockShares = (long)Math.Floor(held * e.Stock / 10m); // 每股配股金額以面額 10 元換算股數
+                    if (exDate == "") { exDate = e.StockExDate; sharesHeld = held; }
+                }
+                if (cashAmt == 0 && stockShares == 0) continue;
+
+                totalCash += cashAmt;
+                if (pending) pendingCash += cashAmt;
+                totalStockShares += stockShares;
+                byStock.TryGetValue(code, out var bs);
+                byStock[code] = (name, bs.Cash + cashAmt, bs.StockShares + stockShares);
+                var yr = exDate[..4];
+                byYear[yr] = byYear.GetValueOrDefault(yr) + cashAmt;
+                items.Add(new
+                {
+                    code, name, exDate, payDate = e.CashPayDate, shares = sharesHeld,
+                    cashPerShare = e.Cash, cash = cashAmt, stockPerShare = e.Stock, stockShares, pending
+                });
+            }
+        }
+
+        if (changed)
+        {
+            try { File.WriteAllText(DividendEventsFile, JsonSerializer.Serialize(cache, JsonOpts)); } catch { }
+        }
+
+        return Results.Json(new
+        {
+            totalCash, pendingCash, totalStockShares, failed,
+            byStock = byStock.OrderBy(kv => kv.Key).Select(kv => new { code = kv.Key, name = kv.Value.Name, cash = kv.Value.Cash, stockShares = kv.Value.StockShares }),
+            byYear = byYear.Select(kv => new { year = kv.Key, cash = kv.Value }),
+            items = items
+        });
+    }
+
     // 已實現損益：逐筆賣出明細與依股票彙總
     static IResult GetRealized()
     {
@@ -817,8 +945,15 @@ td.year-stock{{color:#080}}
   <div class='card'><div class='label'>未實現損益</div><div class='value' id='s-pnl'>—</div></div>
   <div class='card'><div class='label'>損益率</div><div class='value' id='s-pct'>—</div></div>
   <div class='card'><div class='label'>已實現損益 <a href='/stocks/history' style='font-size:.72rem;color:#999'>明細</a></div><div class='value' id='s-realized'>—</div></div>
+  <div class='card' style='cursor:pointer' onclick='toggleDivDetail()'><div class='label'>累計已領股利 <span style='font-size:.72rem;color:#999'>明細 ▾</span></div><div class='value' id='s-divrecv'>載入中…</div><div id='s-divstock' style='font-size:.75rem;color:#080'></div></div>
   <div class='card'><div class='label'>借款累計利息 <a href='/debt' style='font-size:.72rem;color:#999'>明細</a></div><div class='value neg' id='s-loanint'>—</div></div>
-  <div class='card'><div class='label'>投資淨利 <small style='color:#aaa'>(未實現+已實現−利息)</small></div><div class='value' id='s-net'>—</div></div>
+  <div class='card'><div class='label'>投資淨利 <small style='color:#aaa'>(未實現+已實現+股利−利息)</small></div><div class='value' id='s-net'>—</div></div>
+</div>
+<div id='div-detail' style='display:none;margin-bottom:20px'>
+  <p style='color:#888;font-size:.85rem;margin:0 0 6px'>依每次除權息日「前一天」的持股計算（買進日在除息日前才算），資料來源 FinMind（公開資訊觀測站）。現金股利未扣匯費與二代健保補充保費。配股的價值已透過「配股」交易算進庫存損益，因此只列股數、不計入投資淨利。</p>
+  <div class='table-wrap'><table id='div-table'><thead><tr>
+    <th>除權息日</th><th>股號</th><th>股名</th><th>當時持股(股)</th><th>每股現金</th><th>現金股利(元)</th><th>發放日</th><th>每股配股(元)</th><th>配股(股)</th>
+  </tr></thead><tbody id='div-tbody'></tbody></table></div>
 </div>
 <div class='table-wrap'>
 <table id='inv-table'>
@@ -848,6 +983,36 @@ let divData = {{}};
 
 // 投資用途貸款與股票質借的累計利息（不分個股），投資淨利 = 未實現 + 已實現 − 累計利息
 let loanInterest = null;
+// 累計已領現金股利：依每次除息日前一天的持股計算
+let divReceived = null;
+async function loadDivReceived() {{
+  const el = document.getElementById('s-divrecv');
+  try {{
+    const r = await fetch('/api/stocks/dividends/received');
+    const d = await r.json();
+    divReceived = d.totalCash || 0;
+    el.textContent = '+' + fmt(divReceived);
+    el.className = 'value pos';
+    const sub = [];
+    if (d.totalStockShares > 0) sub.push('配股 ' + fmt(d.totalStockShares) + ' 股');
+    if (d.pendingCash > 0) sub.push('待發放 ' + fmt(d.pendingCash));
+    if (d.failed && d.failed.length) sub.push('⚠ 查不到：' + d.failed.join(','));
+    document.getElementById('s-divstock').textContent = sub.join('｜');
+    el.title = (d.byYear || []).map(y => y.year + ' 年：' + fmt(y.cash)).join('\n')
+      + '\n────\n' + (d.byStock || []).map(s => s.code + ' ' + s.name + '：' + fmt(s.cash) + (s.stockShares ? '（配股 ' + fmt(s.stockShares) + ' 股）' : '')).join('\n');
+    const items = (d.items || []).slice().sort((a, b) => b.exDate.localeCompare(a.exDate));
+    document.getElementById('div-tbody').innerHTML = items.map(i => `<tr>
+      <td>${{i.exDate}}</td><td>${{i.code}}</td><td>${{i.name}}</td><td>${{fmt(i.shares)}}</td>
+      <td>${{i.cashPerShare ? i.cashPerShare : ''}}</td><td class='pos'>${{i.cash ? fmt(i.cash) : ''}}</td>
+      <td>${{i.cash ? (i.payDate && !i.payDate.startsWith('0000') ? i.payDate : '') + (i.pending ? ' (待發放)' : '') : ''}}</td>
+      <td>${{i.stockPerShare ? i.stockPerShare : ''}}</td><td class='year-stock'>${{i.stockShares ? fmt(i.stockShares) : ''}}</td>
+    </tr>`).join('') || '<tr><td colspan=9 style=text-align:center>尚無股利紀錄</td></tr>';
+  }} catch(e) {{ el.textContent = '—'; }}
+}}
+function toggleDivDetail() {{
+  const el = document.getElementById('div-detail');
+  el.style.display = el.style.display === 'none' ? '' : 'none';
+}}
 // 已實現損益：賣出時從成本最低的批次開始扣，賣出淨收付 − 被扣批次成本
 let realized = null;
 async function loadRealized() {{
@@ -875,7 +1040,7 @@ async function loadLoanInterest() {{
 function setNet(pnl, hasVal) {{
   const el = document.getElementById('s-net');
   if (!hasVal || loanInterest == null) return;
-  const net = pnl + (realized || 0) - loanInterest;
+  const net = pnl + (realized || 0) + (divReceived || 0) - loanInterest;
   el.textContent = (net >= 0 ? '+' : '') + fmt(net);
   el.className = 'value ' + cls(net);
 }}
@@ -1003,6 +1168,8 @@ function updateInvTotals(vis) {{
 }}
 
 let _invCol = null;
+// 股利資料需對外抓取，載入完再補算投資淨利，不擋首屏
+loadDivReceived().then(() => {{ if (_invReapply) _invReapply(); else load(); }});
 Promise.all([loadLoanInterest(), loadRealized()]).then(() => load()).then(async () => {{
   _invCol = setupColumns('inv-table', 'stocks-inv', {{}});
   const inv = initTable('inv-table', {{ cols: 11, onFilter: updateInvTotals }});
