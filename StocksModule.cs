@@ -40,6 +40,7 @@ public static class StocksModule
         app.MapGet("/api/stocks/batch", RunBatch);
         app.MapGet("/api/stocks/info", GetStockInfo);
         app.MapGet("/api/stocks/holdings", GetHoldings);
+        app.MapGet("/api/stocks/realized", GetRealized);
         app.MapGet("/api/stocks/dividends/history", GetDividendsHistory);
         app.MapGet("/api/stocks/dividends/manual", GetDividendsManual);
         app.MapPost("/api/stocks/dividends/manual", SaveDividendManual);
@@ -414,34 +415,85 @@ public static class StocksModule
     static List<(string Code, string Name, int Shares, long Cost)> ComputeHoldingsAsOf(string cutoffDate) =>
         AggregateHoldings(LoadTrades().Where(t => string.Compare(t.Date, cutoffDate, StringComparison.Ordinal) <= 0));
 
-    // 股數以原始股數（而非張）累加，避免逐筆交易各自無條件捨去到「張」造成零股誤差累積消失
-    static List<(string Code, string Name, int Shares, long Cost)> AggregateHoldings(IEnumerable<Trade> trades)
+    static List<(string Code, string Name, int Shares, long Cost)> AggregateHoldings(IEnumerable<Trade> trades) =>
+        RunLedger(trades).Holdings;
+
+    // 每筆買進（含配股）為一個批次，成本含買進手續費（以淨收付為準）
+    sealed class Lot { public long Shares; public decimal Cost; public int Seq; public decimal PerShare => Shares > 0 ? Cost / Shares : 0; }
+
+    internal sealed record RealizedSale(string TradeId, string Date, string Code, string Name, long Shares, long Proceeds, long CostBasis)
     {
-        var agg = new Dictionary<string, (string Name, long Shares, long Cost)>();
+        public long Pnl => Proceeds - CostBasis;
+    }
+
+    // 依交易紀錄逐筆推算庫存與已實現損益。
+    // 賣出時從「每股成本最低」的批次開始扣（同成本則先買的先扣），
+    // 已實現損益 = 賣出淨收付（已扣手續費、交易稅）− 被扣掉批次的成本。
+    // 股數以原始股數（而非張）累加，避免逐筆交易各自無條件捨去到「張」造成零股誤差累積消失
+    internal static (List<(string Code, string Name, int Shares, long Cost)> Holdings, List<RealizedSale> Sales) RunLedger(IEnumerable<Trade> trades)
+    {
+        var lots = new Dictionary<string, List<Lot>>();
+        var names = new Dictionary<string, string>();
+        var sales = new List<RealizedSale>();
+        var seq = 0;
         foreach (var t in trades.OrderBy(t => t.Date)) // 穩定排序：同一天交易維持原始建立順序
         {
-            agg.TryGetValue(t.StockCode, out var cur);
-            if (string.IsNullOrEmpty(cur.Name)) cur.Name = t.StockName;
+            if (!names.ContainsKey(t.StockCode) || string.IsNullOrEmpty(names[t.StockCode])) names[t.StockCode] = t.StockName;
+            if (!lots.TryGetValue(t.StockCode, out var list)) lots[t.StockCode] = list = [];
 
             if (t.TradeType == "現買" || t.TradeType == "配股")
             {
-                cur.Shares += t.Shares;
-                cur.Cost += t.Cost;
+                if (t.Shares <= 0) continue;
+                long cost = t.TradeType == "現買"
+                    ? (t.NetAmount != 0 ? Math.Abs(t.NetAmount) : t.Cost + t.Commission)
+                    : t.Cost;
+                list.Add(new Lot { Shares = t.Shares, Cost = cost, Seq = seq++ });
             }
-            else if (t.TradeType == "現賣" && cur.Shares > 0)
+            else if (t.TradeType == "現賣")
             {
-                var costPerShare = (decimal)cur.Cost / cur.Shares;
-                var newShares = cur.Shares - t.Shares;
-                cur.Cost = newShares <= 0 ? 0 : cur.Cost - (long)Math.Round(costPerShare * t.Shares);
-                cur.Shares = Math.Max(0, newShares);
+                var remaining = t.Shares;
+                decimal basis = 0;
+                foreach (var lot in list.Where(l => l.Shares > 0).OrderBy(l => l.PerShare).ThenBy(l => l.Seq).ToList())
+                {
+                    if (remaining <= 0) break;
+                    var take = Math.Min(remaining, lot.Shares);
+                    var part = take == lot.Shares ? lot.Cost : Math.Round(lot.PerShare * take, 0);
+                    basis += part;
+                    lot.Cost -= part;
+                    lot.Shares -= take;
+                    remaining -= take;
+                }
+                list.RemoveAll(l => l.Shares <= 0);
+                sales.Add(new RealizedSale(t.Id, t.Date, t.StockCode, t.StockName, t.Shares, t.NetAmount, (long)Math.Round(basis)));
             }
-            agg[t.StockCode] = cur;
         }
 
-        return agg.Where(kv => kv.Value.Shares > 0)
-            .Select(kv => (Code: kv.Key, kv.Value.Name, Shares: (int)(kv.Value.Shares / 1000), kv.Value.Cost))
+        var holdings = lots
+            .Select(kv => (Code: kv.Key, Name: names[kv.Key], Shares: kv.Value.Sum(l => l.Shares), Cost: (long)Math.Round(kv.Value.Sum(l => l.Cost))))
+            .Where(x => x.Shares > 0)
+            .Select(x => (x.Code, x.Name, Shares: (int)(x.Shares / 1000), x.Cost))
             .OrderBy(x => x.Code)
             .ToList();
+        return (holdings, sales);
+    }
+
+    // 已實現損益：逐筆賣出明細與依股票彙總
+    static IResult GetRealized()
+    {
+        var sales = RunLedger(LoadTrades()).Sales;
+        var byStock = sales.GroupBy(s => s.Code)
+            .Select(g => new { code = g.Key, name = g.First().Name, shares = g.Sum(s => s.Shares), proceeds = g.Sum(s => s.Proceeds), costBasis = g.Sum(s => s.CostBasis), pnl = g.Sum(s => s.Pnl) })
+            .OrderBy(x => x.code).ToList();
+        var byYear = sales.GroupBy(s => s.Date.Length >= 4 ? s.Date[..4] : "")
+            .Select(g => new { year = g.Key, pnl = g.Sum(s => s.Pnl) })
+            .OrderBy(x => x.year).ToList();
+        return Results.Json(new
+        {
+            total = sales.Sum(s => s.Pnl),
+            byStock,
+            byYear,
+            sales = sales.Select(s => new { tradeId = s.TradeId, date = s.Date, code = s.Code, name = s.Name, shares = s.Shares, proceeds = s.Proceeds, costBasis = s.CostBasis, pnl = s.Pnl })
+        });
     }
 
     // 取得指定股票在截止日（或之前最近交易日）的收盤價；查無歷史資料時，若截止日為今天則退而使用即時報價。
@@ -762,10 +814,11 @@ td.year-stock{{color:#080}}
 <div class='summary' id='summary'>
   <div class='card'><div class='label'>總成本</div><div class='value' id='s-cost'>載入中…</div></div>
   <div class='card'><div class='label'>現值</div><div class='value' id='s-value'>—</div></div>
-  <div class='card'><div class='label'>損益</div><div class='value' id='s-pnl'>—</div></div>
+  <div class='card'><div class='label'>未實現損益</div><div class='value' id='s-pnl'>—</div></div>
   <div class='card'><div class='label'>損益率</div><div class='value' id='s-pct'>—</div></div>
+  <div class='card'><div class='label'>已實現損益 <a href='/stocks/history' style='font-size:.72rem;color:#999'>明細</a></div><div class='value' id='s-realized'>—</div></div>
   <div class='card'><div class='label'>借款累計利息 <a href='/debt' style='font-size:.72rem;color:#999'>明細</a></div><div class='value neg' id='s-loanint'>—</div></div>
-  <div class='card'><div class='label'>投資淨利 <small style='color:#aaa'>(損益−利息)</small></div><div class='value' id='s-net'>—</div></div>
+  <div class='card'><div class='label'>投資淨利 <small style='color:#aaa'>(未實現+已實現−利息)</small></div><div class='value' id='s-net'>—</div></div>
 </div>
 <div class='table-wrap'>
 <table id='inv-table'>
@@ -793,8 +846,22 @@ const curYear = new Date().getFullYear();
 // 今年預計配息（元/股）與股票股利（元），來源同「歷史配息」頁；抓取一次後快取於前端
 let divData = {{}};
 
-// 投資用途貸款與股票質借的累計利息（不分個股），投資淨利 = 損益 − 累計利息
+// 投資用途貸款與股票質借的累計利息（不分個股），投資淨利 = 未實現 + 已實現 − 累計利息
 let loanInterest = null;
+// 已實現損益：賣出時從成本最低的批次開始扣，賣出淨收付 − 被扣批次成本
+let realized = null;
+async function loadRealized() {{
+  try {{
+    const r = await fetch('/api/stocks/realized');
+    const d = await r.json();
+    realized = d.total || 0;
+    const el = document.getElementById('s-realized');
+    el.textContent = (realized >= 0 ? '+' : '') + fmt(realized);
+    el.className = 'value ' + cls(realized);
+    el.title = (d.byYear || []).map(y => y.year + ' 年：' + fmt(y.pnl)).join('\n')
+      + '\n────\n' + (d.byStock || []).map(s => s.code + ' ' + s.name + '：' + fmt(s.pnl)).join('\n');
+  }} catch(e) {{}}
+}}
 async function loadLoanInterest() {{
   try {{
     const r = await fetch('/api/debt/investment-interest');
@@ -808,7 +875,7 @@ async function loadLoanInterest() {{
 function setNet(pnl, hasVal) {{
   const el = document.getElementById('s-net');
   if (!hasVal || loanInterest == null) return;
-  const net = pnl - loanInterest;
+  const net = pnl + (realized || 0) - loanInterest;
   el.textContent = (net >= 0 ? '+' : '') + fmt(net);
   el.className = 'value ' + cls(net);
 }}
@@ -936,7 +1003,7 @@ function updateInvTotals(vis) {{
 }}
 
 let _invCol = null;
-loadLoanInterest().then(() => load()).then(async () => {{
+Promise.all([loadLoanInterest(), loadRealized()]).then(() => load()).then(async () => {{
   _invCol = setupColumns('inv-table', 'stocks-inv', {{}});
   const inv = initTable('inv-table', {{ cols: 11, onFilter: updateInvTotals }});
   if (inv) _invReapply = inv.run;
@@ -2065,14 +2132,21 @@ function showMsg(m, t) {{ document.getElementById('msg').innerHTML = `<div class
     static string BuildHistoryHtml(List<Trade> trades)
     {
         var sorted = trades.OrderByDescending(t => t.Date).ToList();
+        var allSales = RunLedger(trades).Sales;
+        var realizedById = allSales.Where(s => !string.IsNullOrEmpty(s.TradeId))
+            .GroupBy(s => s.TradeId).ToDictionary(g => g.Key, g => g.First());
+        var totRealized = allSales.Sum(s => s.Pnl);
         var rows = sorted.Select(t => {
             var isBuy = t.TradeType == "現買" || t.TradeType == "配股";
             var netCls = isBuy ? "pos" : "neg";
+            var rCell = realizedById.TryGetValue(t.Id, out var rs)
+                ? $"<td class='{(rs.Pnl >= 0 ? "pos" : "neg")}' title='賣出淨收付 {rs.Proceeds:N0} − 成本 {rs.CostBasis:N0}（成本最低批次先賣）'>{rs.Pnl:N0}</td>"
+                : "<td></td>";
             return $@"<tr>
 <td>{t.Date}</td><td>{t.StockCode}</td><td>{t.StockName}</td>
 <td>{t.TradeType}</td><td>{t.Shares:N0}</td><td>{t.Price:N2}</td>
 <td>{t.Cost:N0}</td><td>{t.Commission:N0}</td><td>{t.Tax:N0}</td>
-<td class='{netCls}'>{t.NetAmount:N0}</td><td>{t.OrderNo}</td><td>{t.AccountType}</td>
+<td class='{netCls}'>{t.NetAmount:N0}</td>{rCell}<td>{t.OrderNo}</td><td>{t.AccountType}</td>
 <td><a href='/stocks/history/{t.Id}/edit' class='btn btn-sm btn-outline'>編輯</a>
 <button class='btn btn-sm btn-danger' onclick='delTrade(""{t.Id}"",""{t.Date} {t.StockName} {t.TradeType} {t.Shares:N0} 股"")'>刪除</button></td></tr>";
         });
@@ -2096,14 +2170,15 @@ tfoot td:first-child{{text-align:left}}
 {NavBar("history")}
 <div class='actions' style='margin-bottom:8px'>
   <h1 style='margin:0;flex:1'>📋 交易紀錄 ({sorted.Count} 筆)</h1>
-  <button class='btn btn-sm btn-outline' onclick=""exportTableToExcel('hist-table','交易紀錄',{{btn:this,skipCols:[12]}})"">⬇ 下載Excel</button>
+  <button class='btn btn-sm btn-outline' onclick=""exportTableToExcel('hist-table','交易紀錄',{{btn:this,skipCols:[13]}})"">⬇ 下載Excel</button>
 </div>
+<p class='hint' style='color:#888;font-size:.85rem;margin:0 0 8px'>已實現損益 = 賣出淨收付 − 賣出股數的成本；賣出時從每股成本最低的買進批次開始扣（成本含買進手續費）。滑鼠移到數字上可看算式。</p>
 <div class='table-wrap'>
 <table id='hist-table'>
 <thead><tr>
 <th>日期</th><th>股號</th><th>股名</th><th>買賣別</th>
 <th>股數</th><th>成交價</th><th>成交金額</th><th>手續費</th><th>交易稅</th>
-<th>淨收付</th><th>委託書號</th><th>帳戶</th><th>操作</th>
+<th>淨收付</th><th>已實現損益</th><th>委託書號</th><th>帳戶</th><th>操作</th>
 </tr></thead>
 <tbody>{string.Join("", rows)}</tbody>
 <tfoot><tr>
@@ -2112,7 +2187,8 @@ tfoot td:first-child{{text-align:left}}
   <td id='ht-cost'>{totCost:N0}</td>
   <td id='ht-fee'>{totFee:N0}</td>
   <td id='ht-tax'>{totTax:N0}</td>
-  <td id='ht-net'>{totNet:N0}</td><td></td><td></td><td></td>
+  <td id='ht-net'>{totNet:N0}</td>
+  <td id='ht-realized' class='{(totRealized >= 0 ? "pos" : "neg")}'>{totRealized:N0}</td><td></td><td></td><td></td>
 </tr></tfoot>
 </table>
 </div>
@@ -2123,16 +2199,17 @@ async function delTrade(id, desc) {{
   if (r.ok) location.reload();
   else alert('刪除失敗：' + await r.text());
 }}
-setupColumns('hist-table', 'stocks-history', {{ labels: {{ 12: '操作' }} }});
+setupColumns('hist-table', 'stocks-history', {{ labels: {{ 13: '操作' }} }});
 initTable('hist-table', {{
-  cols: 13,
-  noFilter: [10, 12],
+  cols: 14,
+  noFilter: [11, 13],
   sumCols: [
     {{col: 4, id: 'ht-shares'}},
     {{col: 6, id: 'ht-cost'}},
     {{col: 7, id: 'ht-fee'}},
     {{col: 8, id: 'ht-tax'}},
-    {{col: 9, id: 'ht-net'}}
+    {{col: 9, id: 'ht-net'}},
+    {{col: 10, id: 'ht-realized'}}
   ]
 }});
 </script>
