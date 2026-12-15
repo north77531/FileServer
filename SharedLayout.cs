@@ -22,6 +22,7 @@ public static class SharedLayout
             ("/stocks/batch",     "批量回測", "batch"),
             ("/stocks/watchlist", "關注訊號", "watchlist"),
             ("/stocks/pledge",    "質借",   "pledge"),
+            ("/stocks/plan",      "執行計劃", "plan"),
         ],
         ["debt"] = [
             ("/debt",     "貸款列表", "list"),
