@@ -19,6 +19,7 @@ public static class DividendPlanModule
     {
         app.MapGet("/stocks/plan", PlanPage);
         app.MapGet("/api/stocks/plan/data", GetData);
+        app.MapPost("/api/stocks/plan/tax-baseline", SaveBaseline);
     }
 
     static async Task PlanPage(HttpContext ctx)
@@ -128,7 +129,25 @@ public static class DividendPlanModule
                 years = years?.Select(y => new { year = y.Year, cash = y.Cash, n = y.N, avgClose = y.AvgClose, endClose = y.EndClose, yld = y.Yield, tr = y.TotalReturn, partial = y.Partial })
             });
         }
-        return Results.Json(new { holdings, pledges, divs, etfs = etfStats, etfList });
+        return Results.Json(new { holdings, pledges, divs, etfs = etfStats, etfList, taxBaseline = LoadBaseline() });
+    }
+
+    // 報稅基準存在 DATA_DIR（Fly volume），不放進 repo
+    static readonly string BaselineFile = Path.Combine(Environment.GetEnvironmentVariable("DATA_DIR") ?? Path.Combine(AppContext.BaseDirectory, "data"), "tax_baseline.json");
+    public record TaxBaseline(string? Year, decimal SalaryTax, decimal NonSalaryNet, decimal Dividends, decimal Withholding);
+    static readonly JsonSerializerOptions BaselineJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, PropertyNameCaseInsensitive = true };
+
+    static TaxBaseline? LoadBaseline()
+    {
+        try { return File.Exists(BaselineFile) ? JsonSerializer.Deserialize<TaxBaseline>(File.ReadAllText(BaselineFile), BaselineJson) : null; }
+        catch { return null; }
+    }
+
+    static IResult SaveBaseline(TaxBaseline req)
+    {
+        if (req.SalaryTax < 0 || req.NonSalaryNet < 0 || req.Dividends < 0 || req.Withholding < 0) return Results.BadRequest();
+        File.WriteAllText(BaselineFile, JsonSerializer.Serialize(req, BaselineJson));
+        return Results.Ok();
     }
 
     const string Body = """
@@ -191,13 +210,25 @@ td.num,th.num{text-align:right}
 <div class='table-wrap'><table id='cost-tbl'><thead><tr><th>項目</th><th class='num'>金額</th><th>說明</th></tr></thead><tbody></tbody></table></div>
 
 <h2>⑥ 一整年領息與報稅估算</h2>
+<details class='params' style='display:block'>
+  <summary style='cursor:pointer;font-size:.9rem;color:#0055cc'>報稅基準（填去年度「綜合所得稅稅額估算表」，採本人薪資分開計稅）</summary>
+  <div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px 14px;margin-top:10px'>
+    <div class='field'><label>基準年度</label><input id='tb-year' placeholder='例：114'></div>
+    <div class='field'><label>本人薪資所得應納稅額</label><input type='number' id='tb-sal'></div>
+    <div class='field'><label>不含本人薪資所得淨額</label><input type='number' id='tb-non'></div>
+    <div class='field'><label>當年度股利所得（含配股面額）</label><input type='number' id='tb-div'></div>
+    <div class='field'><label>全部扣繳稅額</label><input type='number' id='tb-wh'></div>
+  </div>
+  <button class='btn btn-sm' onclick='saveBaseline(this)'>儲存</button> <span id='tb-msg' class='note'></span>
+  <p class='note'>股利以外的其他所得、免稅額、扣除額視為不變；只把股利換成換股後的金額重算。資料存在網站資料夾，不會進 GitHub。</p>
+</details>
 <div class='table-wrap'><table id='tax-tbl'><thead><tr><th>項目</th><th class='num'>金額</th><th>說明</th></tr></thead><tbody></tbody></table></div>
 
 <h2>⑦ 各 ETF 歷年殖利率表現</h2>
 <p class='note'>殖利率 = 當年除息的現金股利合計 ÷ 當年平均收盤價；含息報酬 = （年底收盤 + 當年現金股利 − 前一年底收盤）÷ 前一年底收盤。今年為至今數字。資料來源 FinMind。</p>
 <div class='yl-wrap' id='yields'></div>
 
-<p class='note'>※ 僅為試算，不構成投資建議。股價取盤中即時價；手續費以 0.1425% × 折數計、未計最低 20 元；證交稅股票 0.3%、ETF 0.1%。質借利息、可借成數與維持率以元大證金核貸為準。稅額以分開計稅 28% 試算，實際請以國稅局試算為準。</p>
+<p class='note'>※ 僅為試算，不構成投資建議。股價取盤中即時價；手續費以 0.1425% × 折數計、未計最低 20 元；證交稅股票 0.3%、ETF 0.1%。質借利息、可借成數與維持率以元大證金核貸為準。稅額以本人薪資分開計稅、股利擇優（併入綜所稅或 28% 分開計稅）試算，級距用 114 年度；實際請以國稅局試算為準。</p>
 </div>
 
 <script>
@@ -221,6 +252,7 @@ async function init() {
   $('loading').style.display = 'none'; $('app').style.display = '';
   document.querySelectorAll('.params input,.params select').forEach(el => el.addEventListener('input', render));
   renderYields();
+  fillBaseline();
   render();
 }
 
@@ -393,17 +425,70 @@ function renderTax(sells, etfs, annualEtf, taxable, newInt) {
   let nhi = 0;
   for (const e of etfs) if (e.pay * taxable >= 20000) nhi += e.pay * taxable * 0.0211 * e.n;
   for (const x of keepDiv) { const n = payPerYear(x.h.code), per = x.amt / n; if (per >= 20000) nhi += per * 0.0211 * n; }
+
+  // 綜所稅：本人薪資分開計稅（固定），其餘所得淨額 = 基準年度的「不含本人薪資所得淨額」− 基準年度股利 + 新股利
+  const b = D.taxBaseline || {};
+  const hasBase = b.salaryTax > 0 || b.nonSalaryNet > 0;
+  const credit = d => Math.min(d * 0.085, 80000);
+  const rowsTax = [];
+  let divTax;
+  if (hasBase) {
+    const other = b.nonSalaryNet - b.dividends;                     // 股利以外的其他所得淨額（扣完免稅額、扣除額）
+    const lastYear = b.salaryTax + Math.max(0, progressiveTax(b.nonSalaryNet) - credit(b.dividends));
+    const noDiv = b.salaryTax + progressiveTax(other);
+    const combined = b.salaryTax + Math.max(0, progressiveTax(other + taxBase) - credit(taxBase));
+    const separate = b.salaryTax + progressiveTax(other) + taxBase * 0.28;
+    const best = Math.min(combined, separate);
+    divTax = best - noDiv;
+    rowsTax.push(
+      ['不含本人薪資所得淨額（換股後）', other + taxBase, `基準 ${fmt(b.nonSalaryNet)} − 基準股利 ${fmt(b.dividends)} + 新股利 ${fmt(taxBase)}；適用 ${bracketOf(other + taxBase)} 級距`],
+      ['A. 股利併入綜所稅（可抵減 8.5%，上限 8 萬）', combined, `本人薪資分開計稅 ${fmt(b.salaryTax)} + 其餘累進稅 − 抵減 ${fmt(credit(taxBase))}`],
+      ['B. 股利分開計稅 28%', separate, `本人薪資 ${fmt(b.salaryTax)} + 其他所得累進稅 + 股利 × 28%`],
+      [`應納稅額（採 ${combined <= separate ? 'A' : 'B'}，較低者）`, best, `基準年度 ${b.year || ''} 為 ${fmt(lastYear)}，增加 ${fmt(best - lastYear)}`],
+      ['減：扣繳稅額', -b.withholding, '假設薪資扣繳與基準年度相同'],
+      ['應自行繳納稅額', best - b.withholding, `基準年度 ${b.year || ''} 為 ${fmt(lastYear - b.withholding)}`],
+    );
+  } else {
+    divTax = taxBase * 0.28;
+    rowsTax.push(['股利稅額（暫以 28% 估）', divTax, '請在上方填入去年度稅額估算表的數字，改用薪資分開計稅＋股利合併計稅精算']);
+  }
+  const net = gross - divTax - nhi - newInt;
   const rows = [
     ['ETF 配息（年）', annualEtf, etfs.map(e => `${e.code} ${fmt(e.pay)} × ${e.n} 次`).join('、')],
     ...keepDiv.map(x => [`保留 ${x.h.code} ${x.h.name} 配息（年）`, x.amt, `${fmt(x.h.shares)} 張 × 近一年現金股利 ${fmt2(ttmCash(x.h.code))} 元`]),
     ['領息總額（年）', gross, ''],
     ['須申報股利所得（估）', taxBase, `ETF 以 ${Math.round(taxable * 100)}% 計（扣收益平準金／資本利得），個股全額`],
-    ['分開計稅 28%', taxBase * 0.28, '所得高時通常比合併計稅划算；合併計稅可抵減 8.5%（上限 8 萬）'],
+    ...rowsTax,
     ['二代健保補充保費', nhi, '單次給付 ≥ 2 萬，課稅部分 × 2.11%，發放時扣'],
     ['質借利息（年）', newInt, '個人不可抵稅'],
-    ['稅、健保、利息後實拿（年）', gross - taxBase * 0.28 - nhi - newInt, `平均每月 ${wan((gross - taxBase * 0.28 - nhi - newInt) / 12)}`],
+    ['扣股利相關稅、健保、利息後實拿（年）', net, `平均每月 ${wan(net / 12)}；股利相關稅 = 應納稅額 − 沒有股利時的稅額 = ${fmt(divTax)}`],
   ];
-  $('tax-tbl').tBodies[0].innerHTML = rows.map(([a, b, c]) => `<tr${/總額|實拿|須申報/.test(a) ? " style='font-weight:600;background:#f8f8f8'" : ''}><td>${a}</td><td class='num'>${fmt(b)}</td><td class='muted'>${c}</td></tr>`).join('');
+  $('tax-tbl').tBodies[0].innerHTML = rows.map(([a, b, c]) => `<tr${/總額|實拿|須申報|應自行繳納|應納稅額/.test(a) ? " style='font-weight:600;background:#f8f8f8'" : ''}><td>${a}</td><td class='num'>${fmt(b)}</td><td class='muted'>${c}</td></tr>`).join('');
+}
+
+// 綜合所得稅累進稅率（114 年度級距）
+const BRACKETS = [[590000, .05, 0], [1330000, .12, 41300], [2660000, .20, 147700], [4980000, .30, 413700], [Infinity, .40, 911700]];
+function progressiveTax(x) { if (x <= 0) return 0; for (const [lim, r, d] of BRACKETS) if (x <= lim) return x * r - d; }
+function bracketOf(x) { for (const [lim, r] of BRACKETS) if (x <= lim) return Math.round(r * 100) + '%'; }
+
+function fillBaseline() {
+  const b = D.taxBaseline || {};
+  $('tb-year').value = b.year || '';
+  $('tb-sal').value = b.salaryTax || '';
+  $('tb-non').value = b.nonSalaryNet || '';
+  $('tb-div').value = b.dividends || '';
+  $('tb-wh').value = b.withholding || '';
+}
+async function saveBaseline(btn) {
+  const req = {year: $('tb-year').value.trim(), salaryTax: v('tb-sal'), nonSalaryNet: v('tb-non'), dividends: v('tb-div'), withholding: v('tb-wh')};
+  btn.disabled = true;
+  try {
+    const r = await fetch('/api/stocks/plan/tax-baseline', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(req)});
+    if (!r.ok) throw new Error(r.status);
+    D.taxBaseline = req; render();
+    $('tb-msg').textContent = '已儲存';
+  } catch (e) { $('tb-msg').textContent = '儲存失敗：' + e.message; }
+  btn.disabled = false;
 }
 
 function renderYields() {
