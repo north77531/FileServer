@@ -22,7 +22,12 @@ builder.Services.AddHttpClient("goodinfo", client =>
 builder.Services.AddHttpClient();
 AuthModule.AddServices(builder);
 
+// 頁面 HTML（例如工作紀錄整份表格＋內嵌 JSON）壓縮後傳輸，大幅減少下載量
+builder.Services.AddResponseCompression(o => o.EnableForHttps = true);
+
 var app = builder.Build();
+
+app.UseResponseCompression();
 
 // 必須在所有路由之前：未登入一律導向登入頁
 AuthModule.UseAuth(app);

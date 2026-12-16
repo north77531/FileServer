@@ -1326,16 +1326,39 @@ async function createFolder() {{
 
     // ── Data helpers ──────────────────────────────────────────────────────
 
+    // 紀錄快取在記憶體：避免每次請求都重讀、重新解析整份 JSON（WorkLog 為不可變 record，可安全共用）
+    static readonly object LogsLock = new();
+    static List<WorkLog>? _logsCache;
+    static DateTime _logsCacheStamp;
+
+    // 回傳快取的副本，呼叫端可自由增刪而不影響快取
     static List<WorkLog> LoadLogs()
     {
-        if (!File.Exists(LogsFile)) return [];
-        return JsonSerializer.Deserialize<List<WorkLog>>(File.ReadAllText(LogsFile), JsonOpts) ?? [];
+        lock (LogsLock)
+        {
+            var stamp = File.Exists(LogsFile) ? File.GetLastWriteTimeUtc(LogsFile) : DateTime.MinValue;
+            if (_logsCache == null || stamp != _logsCacheStamp)
+            {
+                _logsCache = stamp == DateTime.MinValue ? [] :
+                    JsonSerializer.Deserialize<List<WorkLog>>(File.ReadAllText(LogsFile), JsonOpts) ?? [];
+                _logsCacheStamp = stamp;
+            }
+            return [.. _logsCache];
+        }
     }
 
     static void SaveLogs(List<WorkLog> logs)
     {
-        Directory.CreateDirectory(DataDir);
-        File.WriteAllText(LogsFile, JsonSerializer.Serialize(logs, JsonOpts));
+        lock (LogsLock)
+        {
+            Directory.CreateDirectory(DataDir);
+            // 先寫暫存檔再換名，避免寫到一半當機留下壞檔
+            var tmp = LogsFile + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(logs, JsonOpts));
+            File.Move(tmp, LogsFile, overwrite: true);
+            _logsCache = [.. logs];
+            _logsCacheStamp = File.GetLastWriteTimeUtc(LogsFile);
+        }
     }
 
     // ── 自由輸入下拉選單選項（Epic Name／Labels／Request Issuer）──────────────
