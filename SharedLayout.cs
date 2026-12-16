@@ -39,7 +39,7 @@ public static class SharedLayout
             ("/life",          "棒棒集點卡", "cards"),
             ("/life/card/add", "新增集點卡", "cardadd"),
             ("/life/subs",     "訂閱服務",   "subs"),
-            ("/life/takachiho", "高千穂搶票", "takachiho"),
+            ("/life/tax",      "所得稅估算", "tax"),
         ],
         ["work"] = [
             ("/work/log",       "工作紀錄", "log"),
