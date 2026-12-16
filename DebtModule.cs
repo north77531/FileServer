@@ -1525,6 +1525,15 @@ populate();
     // 一般貸款：以已過完整月份逐月模擬「當期餘額 × 當期月利率」，寬限期只付息，
     // 本息均攤每月依剩餘期數重算月付金（可反映利率變動），本金均攤每月攤還固定本金。
     // 結清實付 − 結清時計算金額；正值為違約金、手續費等額外成本，負值多半是估算誤差、不計入
+    // 所得稅估算用：各筆房貸在某一年度（1/1～12/31）繳的利息（依還款方式逐月模擬，與銀行利息證明可能有小差異）
+    public static IEnumerable<object> HomeLoanInterest(int year) => LoadLoans()
+        .Where(l => l.LoanType == "房貸")
+        .Select(l => new
+        {
+            id = l.Id, name = l.Name, bank = l.Bank, borrower = l.Borrower, paidOffDate = l.PaidOffDate,
+            interest = Math.Round(Math.Max(0, InterestUntil(l, new DateTime(year, 12, 31)) - InterestUntil(l, new DateTime(year - 1, 12, 31)))),
+        });
+
     public static decimal PayoffDiff(Loan l) =>
         l.PayoffAmount > 0 && l.PayoffBalance > 0 ? l.PayoffAmount.Value - l.PayoffBalance.Value : 0;
 

@@ -10,6 +10,7 @@ public static class IncomeTaxModule
     {
         app.MapGet("/life/tax", Page);
         app.MapGet("/api/life/tax", () => File.Exists(DataFile) ? Results.Text(File.ReadAllText(DataFile), "application/json") : Results.Json(new { }));
+        app.MapGet("/api/life/tax/mortgage", (int year) => Results.Json(DebtModule.HomeLoanInterest(year)));
         app.MapPost("/api/life/tax", async (HttpContext ctx) =>
         {
             using var reader = new StreamReader(ctx.Request.Body);
@@ -77,15 +78,31 @@ details summary{cursor:pointer;color:#0055cc;font-size:.9rem}
 <div class='tx-sec'>
   <h2>扣除額</h2>
   <div class='tx-grid'>
-    <div class='field'><label>一般扣除額</label><select id='dedMode'><option value='std'>標準扣除額</option><option value='item'>列舉扣除額</option></select></div>
-    <div class='field' id='itemWrap'><label>列舉扣除額合計</label><input type='number' id='itemized' value='0'></div>
     <div class='field'><label>身心障礙人數</label><input type='number' id='nDis' value='0' min='0'></div>
     <div class='field'><label>就讀大專子女人數</label><input type='number' id='nEdu' value='0' min='0'></div>
     <div class='field'><label>6 歲以下子女人數</label><input type='number' id='nKid' value='0' min='0'></div>
     <div class='field'><label>長照需要人數</label><input type='number' id='nLtc' value='0' min='0'></div>
     <div class='field'><label>自住房屋租金支出（全年）</label><input type='number' id='rent' value='0'></div>
   </div>
-  <p class='note'>幼兒學前、長期照顧、房屋租金三項特別扣除有排富條款：適用稅率 20% 以上、或股利選擇分開計稅時不能扣，下方試算會自動判斷。</p>
+  <p class='note'>長期照顧、房屋租金特別扣除有排富條款：適用稅率 20% 以上、或股利選擇分開計稅時不能扣，下方試算會自動判斷（幼兒學前已無排富）。</p>
+  <h2 style='margin-top:14px'>列舉扣除額 <span id='genPick' style='font-size:.85rem;font-weight:normal;color:#0055cc'></span></h2>
+  <div class='tx-grid'>
+    <div class='field'><label>捐贈：機關團體（上限所得總額 20%）</label><input type='number' id='donOrg' value='0'></div>
+    <div class='field'><label>捐贈：政府（無上限）</label><input type='number' id='donGov' value='0'></div>
+    <div class='field'><label>人身保險費（非健保，每人上限 2.4 萬後）</label><input type='number' id='insur' value='0'></div>
+    <div class='field'><label>健保費（無上限）</label><input type='number' id='nhi' value='0'></div>
+    <div class='field'><label>醫藥及生育費</label><input type='number' id='medical' value='0'></div>
+    <div class='field'><label>其他列舉（災害損失等）</label><input type='number' id='itemOther' value='0'></div>
+    <div class='field'><label>自用住宅購屋借款利息（全年）</label><input type='number' id='mortgage' value='0'></div>
+  </div>
+  <div style='margin-top:10px'><button class='btn' onclick='importMortgage()'>從負債的房貸帶入利息</button></div>
+  <div id='mort-detail' style='font-size:.82rem;color:#555;margin-top:6px'></div>
+  <p class='note'>購屋借款利息：每戶限一屋、須本人／配偶／受扶養親屬設籍且未出租；可扣 = min(利息, 30 萬) − 儲蓄投資特別扣除額。列舉合計比標準扣除額高時才會採用。</p>
+</div>
+
+<div class='tx-sec' id='bracket-box'>
+  <h2>距離 30% 級距</h2>
+  <div id='bracket'></div>
 </div>
 
 <div class='tx-cards'>
@@ -117,7 +134,7 @@ const PRESETS = {
   '115': {ex: 101000, ex70: 151500, std: 136000, sal: 227000, dis: 227000, base: 213000, br1: 610000, br2: 1380000, br3: 2770000, br4: 5190000},
   '114': {ex: 97000, ex70: 145500, std: 131000, sal: 218000, dis: 218000, base: 213000, br1: 590000, br2: 1330000, br3: 2660000, br4: 4980000},
 };
-const COMMON = {save: 270000, kid1: 120000, kid2: 150000, ltc: 180000, rent: 180000, edu: 25000};
+const COMMON = {save: 270000, kid1: 150000, kid2: 225000, ltc: 180000, rent: 180000, edu: 25000};
 const PARAM_LABELS = {ex: '免稅額', ex70: '免稅額（70 歲以上）', std: '標準扣除額（單身）', sal: '薪資特別扣除額', dis: '身障特別扣除額', base: '每人基本生活費',
   br1: '5% 級距上限', br2: '12% 級距上限', br3: '20% 級距上限', br4: '30% 級距上限',
   save: '儲蓄投資特別扣除上限', kid1: '幼兒學前（第 1 名）', kid2: '幼兒學前（第 2 名起）', ltc: '長照特別扣除（每人）', rent: '房屋租金特別扣除上限', edu: '教育學費（每人）'};
@@ -125,7 +142,7 @@ let P = {};
 const $ = id => document.getElementById(id);
 const n = id => Math.max(0, Number($(id).value) || 0);
 const money = v => (v < 0 ? '−' : '') + Math.round(Math.abs(v)).toLocaleString();
-const INPUTS = ['year', 'hasSpouse', 'deps', 'n70', 'salSelf', 'salSpouse', 'div', 'interest', 'other', 'withhold', 'etfRatio', 'dedMode', 'itemized', 'nDis', 'nEdu', 'nKid', 'nLtc', 'rent'];
+const INPUTS = ['year', 'hasSpouse', 'deps', 'n70', 'salSelf', 'salSpouse', 'div', 'interest', 'other', 'withhold', 'etfRatio', 'donOrg', 'donGov', 'insur', 'nhi', 'medical', 'itemOther', 'mortgage', 'nDis', 'nEdu', 'nKid', 'nLtc', 'rent'];
 
 function renderParams() {
   P = {...PRESETS[$('year').value], ...COMMON};
@@ -156,11 +173,17 @@ function scenario(split, divMode, allowRich) {
   const sepNet = split ? Math.max(0, sepIncome - P.ex) : 0;
   const sepTax = prog(sepNet);
 
-  const general = $('dedMode').value === 'item' ? n('itemized') : P.std * (spouse ? 2 : 1);
   const save = Math.min(interest, P.save);
+  const grossInc = salSelf + salSp + interest + other + (divMode === 'comb' ? D : 0);
+  const mortDed = Math.max(0, Math.min(n('mortgage'), 300000) - save);
+  const donOrgDed = Math.min(n('donOrg'), Math.round(grossInc * 0.2));
+  const itemized = n('donGov') + donOrgDed + n('insur') + n('nhi') + n('medical') + n('itemOther') + mortDed;
+  const std = P.std * (spouse ? 2 : 1);
+  const useItem = itemized > std;
+  const general = useItem ? itemized : std;
   const dis = n('nDis') * P.dis, edu = n('nEdu') * P.edu;
   const kids = n('nKid'), rich = allowRich && divMode === 'comb';
-  const kid = rich ? (kids > 0 ? P.kid1 + (kids - 1) * P.kid2 : 0) : 0;
+  const kid = kids > 0 ? P.kid1 + (kids - 1) * P.kid2 : 0; // 幼兒學前已無排富
   const ltc = rich ? n('nLtc') * P.ltc : 0;
   const rent = rich ? Math.min(n('rent'), P.rent) : 0;
   const baseDiff = Math.max(0, P.base * N - (exTotal + general + save + dis + edu + kid + ltc + rent));
@@ -174,7 +197,7 @@ function scenario(split, divMode, allowRich) {
   const divTax = divMode === 'sep' ? Math.round(D * 0.28) : 0;
   const total = sepTax + tax - credit + divTax;
   const richBlocked = Math.max(marginal(net), split ? marginal(sepNet) : 0) >= 0.2;
-  return {split, divMode, N, exTotal, sepIncome, sepNet, sepTax, general, save, dis, edu, kid, ltc, rent, baseDiff, remainIncome, exRemain, net, tax, credit, divTax, total, richBlocked, rich,
+  return {split, divMode, N, exTotal, itemized, std, useItem, mortDed, donOrgDed, grossInc, sepIncome, sepNet, sepTax, general, save, dis, edu, kid, ltc, rent, baseDiff, remainIncome, exRemain, net, tax, credit, divTax, total, richBlocked, rich,
     gross: n('salSelf') + (spouse ? n('salSpouse') : 0) + D + interest + other};
 }
 function best(split, divMode) {
@@ -189,7 +212,6 @@ const DIV_LABEL = {comb: '併入綜所稅', sep: '分開 28%'};
 function calc() {
   const spouse = $('hasSpouse').checked;
   document.querySelectorAll('.sp').forEach(el => el.style.display = spouse ? '' : 'none');
-  $('itemWrap').style.display = $('dedMode').value === 'item' ? '' : 'none';
   const splits = ['', 'self', ...(spouse ? ['spouse'] : [])];
   const list = [];
   for (const s of splits) for (const d of ['comb', 'sep']) list.push(best(s, d));
@@ -206,7 +228,7 @@ function calc() {
   $('c-rate').textContent = min.gross > 0 ? (min.total / min.gross * 100).toFixed(1) + '%' : '—';
 
   const w = [];
-  if ((n('nKid') || n('nLtc') || n('rent')) && !min.rich) w.push('最佳方式下，幼兒學前、長照、房屋租金特別扣除因排富條款不能扣。');
+  if ((n('nLtc') || n('rent')) && !min.rich) w.push('最佳方式下，長照、房屋租金特別扣除因排富條款不能扣。');
   if (min.split && min.exRemain + min.general > min.remainIncome) w.push('合併部分的所得不夠扣完免稅額和扣除額，多出來的部分不能拿去扣分開計稅的薪資。');
   $('warns').innerHTML = w.map(x => `<div class='warn'>${x}</div>`).join('');
 
@@ -215,7 +237,8 @@ function calc() {
     ...(min.split ? [['分開計稅薪資所得（已減薪資特別扣除）', money(min.sepIncome)], ['　減：該人免稅額', money(-P.ex)], ['　分開計稅淨額 → 稅額', money(min.sepNet) + ' → ' + money(min.sepTax)]] : []),
     ['合併部分所得總額', money(min.remainIncome)],
     ['　減：免稅額', money(-min.exRemain)],
-    ['　減：' + ($('dedMode').value === 'item' ? '列舉' : '標準') + '扣除額', money(-min.general)],
+    ['　減：' + (min.useItem ? '列舉' : '標準') + '扣除額', money(-min.general)],
+    ...(min.useItem ? [['　　其中購屋借款利息（已減儲蓄投資）', money(min.mortDed)], ['　　其中機關團體捐贈（20% 上限內）', money(min.donOrgDed)]] : []),
     ['　減：儲蓄投資特別扣除', money(-min.save)],
     ['　減：身障／教育學費特別扣除', money(-(min.dis + min.edu))],
     ['　減：幼兒學前／長照／房租特別扣除', money(-(min.kid + min.ltc + min.rent))],
@@ -228,8 +251,46 @@ function calc() {
     ['應自行繳納（負數為退稅）', money(pay)],
   ];
   $('detail').querySelector('tbody').innerHTML = rows.map(([a, b]) => `<tr><td>${a}</td><td class='num'>${b}</td></tr>`).join('');
+  renderBracket(min);
   scheduleSave();
 }
+
+function renderBracket(m) {
+  $('genPick').textContent = `合計 ${money(m.itemized)}，標準扣除額 ${money(m.std)} → 採${m.useItem ? '列舉' : '標準'}`;
+  const lim = P.br3, out = [];
+  const line = (label, net) => {
+    const room = lim - net;
+    return room >= 0
+      ? `<div>${label}：淨額 <b>${money(net)}</b>，適用 ${Math.round(marginal(net) * 100)}%，距 30% 級距（${money(lim)}）還有 <b class='neg'>${money(room)}</b></div>`
+      : `<div>${label}：淨額 <b>${money(net)}</b>，已有 <b class='pos'>${money(-room)}</b> 落在 30% 以上</div>`;
+  };
+  if (m.split) out.push(line('分開計稅的薪資', m.sepNet));
+  out.push(line(m.split ? '合併部分（股利、利息、配偶薪資等）' : '綜合所得淨額', m.net));
+  // 捐款只會減少合併部分
+  const over = m.net - lim;
+  if (over > 0) {
+    const needItem = over + (m.useItem ? 0 : m.std - m.itemized);
+    out.push(`<div class='warn'>合併部分要壓到 30% 以下，列舉扣除要再增加約 <b>${money(needItem)}</b>（例如捐款；機關團體捐贈上限為所得總額 20%，約 ${money(m.grossInc * 0.2)}）。${m.useItem ? '' : '目前列舉還沒超過標準扣除額，前面的 ' + money(m.std - m.itemized) + ' 沒有節稅效果。'}</div>`);
+  }
+  if (m.split && m.sepNet > lim) out.push(`<div class='warn'>分開計稅的薪資部分已超過 30% 級距。捐款、保險等列舉扣除只能減合併部分，壓不到這一塊。</div>`);
+  const r = marginal(m.net);
+  out.push(`<p class='note'>以目前的最佳方式，${m.useItem ? '每多 1 萬元列舉扣除（捐款、保險費等）約少繳 ' + money(10000 * r) + ' 元稅（' + Math.round(r * 100) + '%）' : '列舉扣除還低於標準扣除額 ' + money(m.std - m.itemized) + '，超過這個數字之後每多 1 萬元才少繳約 ' + money(10000 * r) + ' 元'}。捐款的錢本身是支出，節稅只會回來一部分。</p>`);
+  $('bracket').innerHTML = out.join('');
+}
+
+async function importMortgage() {
+  const yr = Number($('year').value) + 1911;
+  $('mort-detail').textContent = '讀取房貸資料中…';
+  let list;
+  try { list = await (await fetch('/api/life/tax/mortgage?year=' + yr)).json(); }
+  catch (e) { $('mort-detail').textContent = '讀取失敗'; return; }
+  if (!list.length) { $('mort-detail').textContent = '負債裡沒有房貸。'; return; }
+  window._mort = list;
+  $('mort-detail').innerHTML = `${yr} 年各筆房貸利息（依還款方式逐月推算，請以銀行的利息證明為準；每戶只能選一屋）：<br>` +
+    list.map((l, i) => `<label class='chk' style='padding:2px 0'><input type='radio' name='mort' value='${i}'> ${esc(l.name)}｜${esc(l.bank)}｜借款人 ${esc(l.borrower)}：<b>${money(l.interest)}</b>${l.paidOffDate ? '（' + esc(l.paidOffDate) + ' 結清）' : ''}</label>`).join('');
+  $('mort-detail').querySelectorAll('input[name=mort]').forEach(el => el.addEventListener('change', () => { $('mortgage').value = list[el.value].interest; calc(); }));
+}
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 let saveTimer;
 function scheduleSave() {
@@ -267,7 +328,6 @@ async function importDiv() {
 
 INPUTS.forEach(id => $(id).addEventListener(id === 'year' ? 'change' : 'input', () => { if (id === 'year') renderParams(); calc(); }));
 $('hasSpouse').addEventListener('change', calc);
-$('dedMode').addEventListener('change', calc);
 
 (async () => {
   try {
