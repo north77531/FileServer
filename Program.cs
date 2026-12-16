@@ -37,6 +37,7 @@ PassbookCheck.MapRoutes(app);
 BrokerStatementImport.MapRoutes(app);
 PledgeModule.MapRoutes(app);
 DividendPlanModule.MapRoutes(app);
+TotalReturnModule.MapRoutes(app);
 PledgeStatementImport.MapRoutes(app);
 DebtModule.MapRoutes(app);
 HouseModule.MapRoutes(app);
