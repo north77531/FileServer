@@ -908,7 +908,7 @@ async function parseStatement(fileArg) {{
     if (allImages) {{
       ocrProgress = v => impStatus(`判斷截圖類型 ${{Math.round(v * 100)}}%`);
       const {{ data }} = await worker.recognize(pages[0]);
-      if (!parseOcrText(data.text).rows.length && await tryAppRepay(pages)) return;
+      if (!parseOcrText(data.text).rows.length && await tryAppRepay(files)) return;
     }}
     let all = {{ statementDate: '', rows: [], totals: null, problems: [] }};
     const images = [];

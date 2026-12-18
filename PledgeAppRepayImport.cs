@@ -1,130 +1,27 @@
 using System.Text.Json;
-using Anthropic;
-using Anthropic.Models.Beta.Messages;
 
 // 證金 App「申請紀錄」還款截圖匯入：
 // 卡片式中文版面（日期、股號、現金還款、還款本金、償還利息、預計退還／保留於證金張數），
-// tesseract 英文模型讀不準，改由伺服器呼叫 Claude 讀圖輸出 JSON，再與現有質借比對產生預覽，
-// 使用者勾選確認後才寫入。API 金鑰來自環境變數 ANTHROPIC_API_KEY（同 WhyKidsModule）。
+// 在瀏覽器內以 tesseract.js 中文模型（chi_tra）辨識並解析成欄位（不呼叫任何外部 AI API），
+// 這裡負責與現有質借比對產生預覽，使用者確認（可修正辨識結果）後才寫入。
 public static class PledgeAppRepayImport
 {
-    const string ModelId = "claude-opus-5-5";
-    const int MaxImages = 10;
     static readonly JsonSerializerOptions WebJson = new(JsonSerializerDefaults.Web);
-    static AnthropicClient? _client;
 
     public static void MapRoutes(WebApplication app)
     {
-        app.MapPost("/api/stocks/pledge/app-repay/parse", Parse);
+        app.MapPost("/api/stocks/pledge/app-repay/preview", Preview);
         app.MapPost("/api/stocks/pledge/app-repay/apply", Apply);
     }
 
-    // ── 1. 截圖 → 還款紀錄（Claude 讀圖）→ 比對預覽 ─────────────────────────
+    // ── 1. 瀏覽器辨識出的還款紀錄 → 比對預覽 ─────────────────────────────
 
-    const string Prompt = """
-        這些是台灣證券金融公司 App「申請紀錄」頁面的截圖，可能有多張、內容可能重疊。
-        每張卡片是一筆還款申請，內容包含：左側日期（月/日，例如 12/17）、股號與股名（例如 0050 元大台灣50）、
-        還款類型（例如 現金還款、賣出還款）、右上「擔保N張」、金額，以及展開後的明細：
-        借款利率、還款本金、償還利息、交割銀行、預計退還總張數、保留於證金張數。
-
-        請逐張卡片抽出資料：
-        - date：卡片上的「月/日」，格式 MM/DD
-        - stockCode：股號（例如 0050、00878、2892），stockName：股名，去掉字間空白
-        - repayType：卡片上的還款類型原文
-        - rate：借款利率（百分比數字，例如 3.92）
-        - principal：還款本金（整數元）；沒展開明細時用卡片上的金額
-        - interest：償還利息（整數元）；看不到時填 -1
-        - returnedShares：預計退還總張數；看不到時填 -1
-        - retainedShares：保留於證金張數；看不到時填 -1
-        卡片被截斷、看不到股號或金額的不要列。同一張卡片出現在多張截圖只列一次。
-        如果截圖根本不是這種還款申請紀錄（例如月對帳單表格），kind 填 other、items 留空。
-        """;
-
-    static readonly Dictionary<string, JsonElement> Schema = new()
-    {
-        ["type"] = JsonSerializer.SerializeToElement("object"),
-        ["additionalProperties"] = JsonSerializer.SerializeToElement(false),
-        ["required"] = JsonSerializer.SerializeToElement(new[] { "kind", "items" }),
-        ["properties"] = JsonSerializer.SerializeToElement(new Dictionary<string, object>
-        {
-            ["kind"] = new { type = "string", @enum = new[] { "repayment_records", "other" } },
-            ["items"] = new
-            {
-                type = "array",
-                items = new Dictionary<string, object>
-                {
-                    ["type"] = "object",
-                    ["additionalProperties"] = false,
-                    ["required"] = new[] { "date", "stockCode", "stockName", "repayType", "rate", "principal", "interest", "returnedShares", "retainedShares" },
-                    ["properties"] = new Dictionary<string, object>
-                    {
-                        ["date"] = new { type = "string" },
-                        ["stockCode"] = new { type = "string" },
-                        ["stockName"] = new { type = "string" },
-                        ["repayType"] = new { type = "string" },
-                        ["rate"] = new { type = "number" },
-                        ["principal"] = new { type = "integer" },
-                        ["interest"] = new { type = "integer" },
-                        ["returnedShares"] = new { type = "integer" },
-                        ["retainedShares"] = new { type = "integer" },
-                    },
-                },
-            },
-        }),
-    };
-
-    record ParseRequest(List<string> Images);
-    record Extracted(string Kind, List<ExtractedItem> Items);
-    record ExtractedItem(string Date, string StockCode, string StockName, string RepayType, decimal Rate,
+    public record ExtractedItem(string Date, string StockCode, string StockName, string RepayType, decimal Rate,
         decimal Principal, decimal Interest, int ReturnedShares, int RetainedShares);
+    public record PreviewRequest(List<ExtractedItem> Items);
 
-    static async Task<IResult> Parse(ParseRequest req, CancellationToken ct)
-    {
-        var images = (req.Images ?? []).Take(MaxImages).Select(DecodeDataUrl).Where(x => x != null).ToList();
-        if (images.Count == 0) return Results.BadRequest("沒有可辨識的圖片");
-        var apiKey = Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY");
-        if (string.IsNullOrEmpty(apiKey)) return Results.Problem("伺服器尚未設定 ANTHROPIC_API_KEY", statusCode: 503);
-        _client ??= new AnthropicClient { ApiKey = apiKey };
-
-        var content = new List<BetaContentBlockParam>();
-        foreach (var (mediaType, data) in images.Select(x => x!.Value))
-            content.Add(new BetaImageBlockParam { Source = new BetaBase64ImageSource { Data = data, MediaType = mediaType } });
-        content.Add(new BetaTextBlockParam { Text = Prompt });
-
-        Extracted? extracted;
-        try
-        {
-            var resp = await _client.Beta.Messages.Create(new MessageCreateParams
-            {
-                Model = ModelId,
-                MaxTokens = 8000,
-                Messages = [new BetaUserMessageParam { Content = content }],
-                // 單純抽欄位，用低 effort 回得快
-                OutputConfig = new BetaOutputConfig { Effort = Effort.Low, Format = new BetaJsonOutputFormat { Schema = Schema } },
-                // 被安全分類器擋下時，由伺服器自動改用合適的備援模型
-                Betas = ["server-side-fallback-2026-07-01"],
-                Fallbacks = new Default(),
-            }, ct);
-            if (resp.StopReason == "refusal") return Results.Problem("AI 拒絕辨識這張圖片", statusCode: 502);
-            var json = string.Concat(resp.Content.Select(b => b.TryPickText(out var t) ? t.Text : ""));
-            extracted = JsonSerializer.Deserialize<Extracted>(json, WebJson);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            Console.Error.WriteLine($"[app-repay] Claude error: {ex.GetType().Name}: {ex.Message}");
-            return Results.Problem("AI 辨識失敗：" + ex.Message, statusCode: 502);
-        }
-        if (extracted == null || extracted.Kind != "repayment_records" || extracted.Items.Count == 0)
-            return Results.Json(new { kind = "other", items = Array.Empty<object>() }, WebJson);
-
-        return Results.Json(new { kind = "repayment_records", items = BuildPreview(extracted.Items, PledgeModule.LoadPledges()) }, WebJson);
-    }
-
-    static (string MediaType, string Data)? DecodeDataUrl(string s)
-    {
-        var m = System.Text.RegularExpressions.Regex.Match(s ?? "", @"^data:(image/(?:png|jpeg|gif|webp));base64,(.+)$");
-        return m.Success ? (m.Groups[1].Value, m.Groups[2].Value) : null;
-    }
+    static IResult Preview(PreviewRequest req) =>
+        Results.Json(new { items = BuildPreview(req.Items ?? [], PledgeModule.LoadPledges()) }, WebJson);
 
     public record Candidate(string Id, string LoanDate, int Shares, decimal Principal, decimal ExpectedInterest);
 
@@ -139,7 +36,6 @@ public static class PledgeAppRepayImport
         var today = DateTime.UtcNow.AddHours(8).Date;
         var items = raw
             .Select(x => x with { StockCode = x.StockCode.Trim(), StockName = x.StockName.Replace(" ", "").Trim() })
-            .DistinctBy(x => (x.Date, x.StockCode, x.Principal, x.Interest))
             .ToList();
         var taken = new HashSet<string>();
         var result = new List<PreviewItem>();
@@ -272,40 +168,164 @@ public static class PledgeAppRepayImport
 
     // ── 前端腳本（插入質借頁）────────────────────────────────────────────
     public const string Js = """
-// 證金 App「申請紀錄」還款截圖：tesseract 讀不到對帳單表格時改送伺服器由 AI 辨識
-async function tryAppRepay(canvases) {
-  impStatus('看起來不是月對帳單，改用 AI 辨識 App 還款截圖…');
-  const images = canvases.map(c => {
-    const k = Math.min(1, 2000 / Math.max(c.width, c.height));
-    const s = document.createElement('canvas');
-    s.width = Math.round(c.width * k); s.height = Math.round(c.height * k);
-    s.getContext('2d').drawImage(c, 0, 0, s.width, s.height);
-    return s.toDataURL('image/jpeg', 0.88);
-  });
-  const r = await fetch('/api/stocks/pledge/app-repay/parse', {
-    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ images })
-  });
-  impStatus('');
-  if (!r.ok) {
-    let msg = '';
-    try { const j = await r.json(); msg = j.detail || j.title || ''; } catch { msg = await r.text().catch(() => ''); }
-    document.getElementById('imp-result').innerHTML = `<div class='alert err'>AI 辨識失敗：${esc(msg)}</div>`;
-    return true;
+// ── 證金 App「申請紀錄」還款截圖（卡片式中文版面）──────────────────────────
+// 在瀏覽器內用 tesseract.js 中文模型（chi_tra，約 2.4MB，第一次下載後快取）辨識，不呼叫外部 AI API
+let chiWorker = null;
+async function getChiWorker() {
+  await loadScript(TESSERACT);
+  if (!chiWorker) {
+    chiWorker = await Tesseract.createWorker('chi_tra+eng', 1, {
+      logger: m => { if (m.status === 'recognizing text') ocrProgress(m.progress); }
+    });
+    // 單一文字區塊：「標籤……數值」才會在同一行
+    await chiWorker.setParameters({ tessedit_pageseg_mode: '6', preserve_interword_spaces: '1' });
   }
-  const res = await r.json();
-  if (res.kind !== 'repayment_records' || !res.items.length) return false;
-  appRepayItems = res.items;
-  renderAppRepay();
+  return chiWorker;
+}
+
+// OCR 常把標籤讀錯字（二款本金、價還利息、億款利率）、$ 讀成 S、日期的「日」讀漏，
+// 所以標籤用寬鬆關鍵字判斷，數值取該行最後一個數字
+function parseAppRepayText(text) {
+  const cards = [];
+  let cur = null, pendingDay = false;
+  const lastNum = s => { const m = s.match(/\d[\d,]*/g); return m ? +m[m.length - 1].replace(/,/g, '') : null; };
+  const month = s => {
+    const d = s.replace(/[iIl|!]/g, '1').replace(/\D/g, '');
+    if (!d) return null;
+    // 12 常被讀成 42、142、i2：兩位數不合理時把十位數當成 1
+    return [d.slice(-2), '1' + d.slice(-1), d.slice(-1)].map(Number).find(v => v >= 1 && v <= 12) ?? null;
+  };
+  for (const raw of text.split('\n')) {
+    const line = raw.trim();
+    if (!line) continue;
+    // 卡片標題：[月/] 股號 股名 擔保N張
+    const head = line.match(/(?:^|\s)(\d{4,6}[A-Z]?)\s+([\u4e00-\u9fff][^擔]*?)\s*(?:擔保\s*(\d+)\s*張|$)/);
+    if (head && !/本金|利息|利率|張數|銀行/.test(line)) {
+      const before = line.slice(0, line.indexOf(head[1]));
+      const mm = before.match(/([\diIl|!]{1,3})\s*\/\s*(\d{1,2})?\s*$/);
+      cur = { month: mm ? month(mm[1]) : null, day: mm && mm[2] ? +mm[2] : null, stockCode: head[1],
+              stockName: head[2].replace(/\s+/g, ''), repayType: '', amount: 0, rate: 0, principal: 0,
+              interest: -1, returnedShares: -1, retainedShares: -1 };
+      cards.push(cur); pendingDay = cur.day == null; continue;
+    }
+    if (!cur) continue;
+    if (pendingDay) {
+      pendingDay = false;
+      const dm = line.match(/^(\d{1,2})(?:\s|$)/);
+      if (dm && +dm[1] >= 1 && +dm[1] <= 31) { cur.day = +dm[1]; if (line.length <= 3) continue; }
+    }
+    if (/交割|銀行|分行/.test(line) || /^[\d\s\/|.,-]{8,}$/.test(line)) continue;  // 交割帳號
+    if (/%/.test(line) || /利率|款利|率/.test(line)) { const m = line.match(/(\d+\.\d+)/); if (m) cur.rate = +m[1]; continue; }
+    if (/退還|總張/.test(line)) { cur.returnedShares = lastNum(line) ?? -1; continue; }
+    if (/保留|證金|留於/.test(line)) { cur.retainedShares = lastNum(line) ?? -1; continue; }
+    if (/利息|還利|息/.test(line)) { cur.interest = lastNum(line) ?? -1; continue; }
+    if (/本金|款本/.test(line)) { cur.principal = lastNum(line) || 0; continue; }
+    const tm = line.match(/(現金|賣出|[\u4e00-\u9fff]{0,2})還款/);
+    if (tm && !cur.repayType) { cur.repayType = /賣出/.test(line) ? '賣出還款' : '現金還款'; cur.amount = lastNum(line.slice(tm.index)) || 0; }
+  }
+  return cards.filter(c => (c.principal || c.amount) > 0)
+    .map(c => ({ ...c, principal: c.principal || c.amount, repayType: c.repayType || '現金還款' }));
+}
+
+// 多張截圖合併：重疊的卡片只留一次；日期讀不完整時借用同批其他卡片的日期並提示
+function finalizeAppCards(cards) {
+  const seen = new Set(), out = [], problems = [];
+  for (const c of cards) {
+    const key = [c.stockCode, c.principal, c.interest].join('|');
+    if (seen.has(key)) continue;
+    seen.add(key); out.push(c);
+  }
+  const known = out.find(c => c.month && c.day);
+  out.forEach((c, i) => {
+    if (!(c.month && c.day) && known) {
+      c.month = c.month || known.month; c.day = c.day || known.day;
+      problems.push(`第 ${i + 1} 筆日期讀不完整，暫用 ${c.month}/${c.day}，請確認`);
+    }
+    c.date = c.month && c.day ? `${String(c.month).padStart(2, '0')}/${String(c.day).padStart(2, '0')}` : '';
+    if (!c.date) problems.push(`第 ${i + 1} 筆讀不到日期，請手動填入（月/日）`);
+    if (c.interest < 0) problems.push(`第 ${i + 1} 筆讀不到償還利息，請手動填入`);
+    if (c.returnedShares < 0 || c.retainedShares < 0) problems.push(`第 ${i + 1} 筆讀不到退還／保留張數，請手動填入`);
+  });
+  return { cards: out, problems };
+}
+
+// 讀不到月對帳單表格的截圖，改試 App 還款卡片；有讀到卡片就接手顯示預覽，回傳 true
+// 中文模型在放大過頭（對帳單用的 5000px）時反而讀錯，另外以 1～2 倍、長邊不超過 3000px 重繪
+async function appRepayCanvas(file) {
+  const img = await createImageBitmap(file);
+  const k = Math.max(1, Math.min(2, 3000 / Math.max(img.width, img.height)));
+  const c = document.createElement('canvas');
+  c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, 0, 0, c.width, c.height);
+  return c;
+}
+
+async function tryAppRepay(files) {
+  impStatus('看起來不是月對帳單，改用中文模型辨識 App 還款截圖（第一次需下載模型）…');
+  const pages = [];
+  for (const f of files) pages.push(await appRepayCanvas(f));
+  const worker = await getChiWorker();
+  const all = [], images = [];
+  for (let p = 0; p < pages.length; p++) {
+    ocrProgress = v => impStatus(`辨識 App 還款截圖 ${p + 1}/${pages.length}：${Math.round(v * 100)}%`);
+    const { data } = await worker.recognize(pages[p]);
+    const cards = parseAppRepayText(data.text);
+    all.push(...cards);
+    if (cards.length) images.push(pages[p].toDataURL('image/jpeg', 0.6));
+  }
+  impStatus('');
+  if (!all.length) return false;
+  const { cards, problems } = finalizeAppCards(all);
+  appRepayEdits = cards.map(c => ({ date: c.date, stockCode: c.stockCode, stockName: c.stockName, repayType: c.repayType,
+    rate: c.rate, principal: c.principal, interest: c.interest, returnedShares: c.returnedShares, retainedShares: c.retainedShares }));
+  appRepayProblems = problems;
+  appRepayImages = images;
+  appRepayItems = [];
+  await refreshAppRepay();
   return true;
 }
 
-let appRepayItems = [];
+let appRepayEdits = [], appRepayItems = [], appRepayProblems = [], appRepayImages = [], appRepayTimer = null;
+
+async function refreshAppRepay() {
+  const r = await fetch('/api/stocks/pledge/app-repay/preview', {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ items: appRepayEdits })
+  });
+  if (!r.ok) { document.getElementById('imp-result').innerHTML = `<div class='alert err'>產生預覽失敗</div>`; return; }
+  const prev = appRepayItems;
+  appRepayItems = (await r.json()).items;
+  // 修正辨識結果後重新比對：保留使用者原本選的對應質借／保留張數去處
+  appRepayItems.forEach((it, i) => {
+    const old = prev[i];
+    if (!old) return;
+    if (it.status === 'match' && it.candidates.some(c => c.id === old.pledgeId)) it.pledgeId = old.pledgeId;
+    if (it.retainTargets.some(c => c.id === old.retainTargetId) || old.retainTargetId === null) it.retainTargetId = old.retainTargetId;
+  });
+  renderAppRepay();
+}
+
+function onAppRepayEdit(el) {
+  const i = +el.dataset.i, k = el.dataset.k, v = el.value.trim();
+  appRepayEdits[i][k] = ['date', 'stockCode'].includes(k) ? v : (v === '' ? -1 : (parseInt(v.replace(/,/g, '')) || 0));
+  appRepayProblems = appRepayProblems.filter(p => !p.startsWith(`第 ${i + 1} 筆`));
+  clearTimeout(appRepayTimer);
+  appRepayTimer = setTimeout(refreshAppRepay, 500);
+}
+
 function renderAppRepay() {
-  const statusLbl = { match: ['還款結清', '#c60'], already: ['已登錄過', '#aaa'], nomatch: ['找不到對應質借', '#c00'] };
+  const statusLbl = { match: ['還款', '#c60'], already: ['已登錄過', '#aaa'], nomatch: ['找不到對應質借', '#c00'] };
   const opt = (c, sel) => `<option value='${c.id}' ${c.id === sel ? 'selected' : ''}>${esc(c.loanDate)} 借款｜${fmt(c.principal)} 元｜${c.shares} 張</option>`;
-  let html = `<div style='margin:12px 0 6px'>辨識到 <strong>${appRepayItems.length}</strong> 筆 App 還款申請紀錄。請確認對應的質借後勾選寫入。</div>
-  <div class='table-wrap'><table class='hist-table'><thead><tr><th></th><th>還款日</th><th>股票</th><th>類型</th>
-  <th class='num'>還款本金</th><th class='num'>償還利息</th><th class='num'>系統估算利息</th><th>對應質借</th><th>退還／保留於證金</th><th>保留張數加到</th><th>狀態</th></tr></thead><tbody>`;
+  const inp = (i, k, w) => {
+    const v = appRepayEdits[i][k];
+    return `<input data-i='${i}' data-k='${k}' value='${esc(typeof v === 'number' && v < 0 ? '' : v)}' style='width:${w}px;padding:2px 4px;font-size:.8rem;text-align:right' oninput='onAppRepayEdit(this)'>`;
+  };
+  let html = `<div style='margin:12px 0 6px'>辨識到 <strong>${appRepayItems.length}</strong> 筆 App 還款申請紀錄（數字欄可直接修正）。請確認對應的質借後勾選寫入。</div>`;
+  if (appRepayProblems.length) html += `<div class='alert err' style='font-size:.85rem'>${appRepayProblems.map(esc).join('<br>')}</div>`;
+  html += `<div style='display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start'><div class='table-wrap' style='flex:1 1 600px;min-width:0'><table class='hist-table'><thead><tr><th></th><th>還款日(月/日)</th><th>股號</th><th>類型</th>
+  <th class='num'>還款本金</th><th class='num'>償還利息</th><th class='num'>系統估算利息</th><th>對應質借</th><th>退還張數</th><th>保留於證金</th><th>保留張數加到</th><th>狀態</th></tr></thead><tbody>`;
   appRepayItems.forEach((it, i) => {
     const ok = it.status === 'match';
     const cand = it.candidates.find(c => c.id === it.pledgeId);
@@ -313,20 +333,23 @@ function renderAppRepay() {
     const exp = cand ? cand.expectedInterest : null;
     const diff = exp != null && it.interest >= 0 && Math.abs(exp - it.interest) > 2;
     const [lbl, color] = statusLbl[it.status] || [it.status, '#888'];
-    html += `<tr style='${ok ? '' : 'color:#999'}'>
+    html += `<tr>
       <td><input type='checkbox' data-ar='${i}' ${ok ? 'checked' : 'disabled'}></td>
-      <td>${esc(it.date)}</td><td>${esc(it.stockCode)} ${esc(it.stockName)}</td><td>${esc(it.repayType)}</td>
-      <td class='num'>${fmt(it.principal)}</td><td class='num'>${it.interest >= 0 ? fmt(it.interest) : '—'}</td>
+      <td>${inp(i, 'date', 56)}</td><td style='white-space:nowrap'>${inp(i, 'stockCode', 56)}<div style='font-size:.75rem;color:#888'>${esc(it.stockName)}</div></td><td style='white-space:nowrap'>${esc(it.repayType)}</td>
+      <td class='num'>${inp(i, 'principal', 90)}</td><td class='num'>${inp(i, 'interest', 70)}</td>
       <td class='num' style='${diff ? 'color:#c00;font-weight:600' : ''}'>${exp != null ? fmt(exp) : '—'}</td>
       <td>${ok ? `<select onchange='appRepayItems[${i}].pledgeId=this.value;renderAppRepay()' style='font-size:.8rem'>${it.candidates.map(c => opt(c, it.pledgeId)).join('')}</select>${partial ? `<div style='font-size:.75rem;color:#c60'>部分還款，剩 ${fmt(cand.principal - it.principal)} 元</div>` : ''}` : '—'}</td>
-      <td>${it.returnedShares >= 0 ? it.returnedShares : '—'}／${it.retainedShares >= 0 ? it.retainedShares : '—'} 張</td>
+      <td>${inp(i, 'returnedShares', 40)}</td><td>${inp(i, 'retainedShares', 40)}</td>
       <td>${ok && it.retainedShares > 0 ? (it.retainTargets.length
           ? `<select onchange='appRepayItems[${i}].retainTargetId=this.value||null' style='font-size:.8rem'><option value=''>不加（只記錄）</option>${it.retainTargets.filter(c => c.id !== it.pledgeId).map(c => opt(c, it.retainTargetId)).join('')}</select>`
           : '<span style="font-size:.8rem;color:#888">沒有其他未結清質借</span>') : '—'}</td>
       <td style='color:${color}'>${lbl}</td></tr>`;
   });
-  html += `</tbody></table></div>
-  <p style='font-size:.78rem;color:#999;margin:6px 0'>全額還款以 App 上的償還利息為準結清；部分還款依系統利率結算利息並扣減本金、張數。「系統估算利息」與 App 差超過 2 元時標紅，請確認是否對應錯質借。保留於證金的張數會加到所選的未結清質借（以整戶維持率計算）。</p>
+  html += `</tbody></table></div>`;
+  if (appRepayImages.length)
+    html += `<div style='flex:0 0 260px;max-height:520px;overflow:auto;border:1px solid #ddd'>${appRepayImages.map(u => `<img src='${u}' style='width:100%;display:block'>`).join('')}</div>`;
+  html += `</div>
+  <p style='font-size:.78rem;color:#999;margin:6px 0'>全額還款以 App 上的償還利息為準結清；部分還款依系統利率結算利息並扣減本金、張數。「系統估算利息」與 App 差超過 2 元時標紅，請確認是否對應錯質借或辨識錯字。保留於證金的張數會加到所選的未結清質借（以整戶維持率計算）。</p>
   <button class='btn btn-sm' onclick='applyAppRepay()'>寫入勾選的還款</button>`;
   document.getElementById('imp-raw').innerHTML = '';
   document.getElementById('imp-result').innerHTML = html;
