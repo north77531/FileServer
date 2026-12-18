@@ -39,6 +39,7 @@ PledgeModule.MapRoutes(app);
 DividendPlanModule.MapRoutes(app);
 TotalReturnModule.MapRoutes(app);
 PledgeStatementImport.MapRoutes(app);
+PledgeAppRepayImport.MapRoutes(app);
 DebtModule.MapRoutes(app);
 HouseModule.MapRoutes(app);
 CarModule.MapRoutes(app);

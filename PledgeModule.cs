@@ -253,7 +253,7 @@ public static class PledgeModule
 
 <div id='importBox' class='form-card' style='display:none;margin-bottom:16px;max-width:none'>
   <strong>📄 依元大證金月對帳單更新質借</strong>
-  <p style='font-size:.85rem;color:#666;margin:6px 0 10px'>選擇對帳單 PDF 或截圖，也可以直接按 Ctrl+V 貼上截圖。PDF 最準；截圖請放大到數字清楚，表格太長可分成多張一起選，重複的列會自動合併。辨識在瀏覽器內進行（第一次需下載辨識模型），完成後先列出變更，勾選確認才會寫入。</p>
+  <p style='font-size:.85rem;color:#666;margin:6px 0 10px'>選擇對帳單 PDF 或截圖，也可以直接按 Ctrl+V 貼上截圖。PDF 最準；截圖請放大到數字清楚，表格太長可分成多張一起選，重複的列會自動合併。辨識在瀏覽器內進行（第一次需下載辨識模型），完成後先列出變更，勾選確認才會寫入。也可以選證金 App「申請紀錄」的還款截圖（展開明細），會改由 AI 辨識還款本金、利息與保留張數，對應到質借後登錄還款。</p>
   <div class='mini-row'>
     <div class='field'><label>對帳單 PDF／截圖（可多選）</label><input type='file' id='imp-file' accept='application/pdf,image/*' multiple style='width:280px'></div>
     <button class='btn btn-sm' id='imp-btn' onclick='parseStatement()'>開始辨識</button>
@@ -752,6 +752,7 @@ function esc(s) {{ return String(s ?? '').replace(/[&<>""']/g, c => ({{'&':'&amp
 // 對帳單是「Microsoft Print to PDF」轉印檔，字已成圖形，所以在瀏覽器內 OCR：
 // PDF 以 pdf.js 放大 4 倍繪成圖、截圖直接使用 → tesseract.js 辨識 → 依數字排列規則拆成各欄
 {SharedLayout.PdfPasswordJs}
+{PledgeAppRepayImport.Js}
 const PDFJS = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
 const PDFJS_WORKER = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
 const TESSERACT = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';
@@ -896,9 +897,19 @@ async function parseStatement(fileArg) {{
   try {{
     impStatus('讀取檔案…');
     const pages = [];
-    for (const f of files) pages.push(...await fileToCanvases(f));
+    let allImages = true;
+    for (const f of files) {{
+      pages.push(...await fileToCanvases(f));
+      if (f.type === 'application/pdf' || /\.pdf$/i.test(f.name || '')) allImages = false;
+    }}
     impStatus('載入辨識模型…');
     const worker = await getOcrWorker();
+    // 全是截圖時先看第一張讀不讀得到對帳單的借款列；讀不到就當成證金 App「申請紀錄」還款截圖，改由 AI 辨識
+    if (allImages) {{
+      ocrProgress = v => impStatus(`判斷截圖類型 ${{Math.round(v * 100)}}%`);
+      const {{ data }} = await worker.recognize(pages[0]);
+      if (!parseOcrText(data.text).rows.length && await tryAppRepay(pages)) return;
+    }}
     let all = {{ statementDate: '', rows: [], totals: null, problems: [] }};
     const images = [];
     for (let p = 0; p < pages.length; p++) {{
@@ -1476,7 +1487,7 @@ refreshTable();
 
     // ── Data helpers ─────────────────────────────────────────────────────
 
-    static decimal SettleInterest(PledgeLoan p, DateTime asOf)
+    public static decimal SettleInterest(PledgeLoan p, DateTime asOf)
     {
         var since = DateTime.Parse(p.InterestSince);
         var days = Math.Max(0, (asOf.Date - since.Date).Days);
