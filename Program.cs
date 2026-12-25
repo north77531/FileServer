@@ -19,6 +19,12 @@ builder.Services.AddHttpClient("goodinfo", client =>
     client.DefaultRequestHeaders.Add("Accept-Language", "zh-TW,zh;q=0.9");
     client.Timeout = TimeSpan.FromSeconds(20);
 });
+builder.Services.AddHttpClient("mops", client =>
+{
+    client.BaseAddress = new Uri("https://mops.twse.com.tw");
+    client.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
+    client.Timeout = TimeSpan.FromSeconds(15);
+});
 builder.Services.AddHttpClient();
 AuthModule.AddServices(builder);
 
@@ -38,6 +44,7 @@ BrokerStatementImport.MapRoutes(app);
 PledgeModule.MapRoutes(app);
 DividendPlanModule.MapRoutes(app);
 TotalReturnModule.MapRoutes(app);
+FinancialEpsModule.MapRoutes(app);
 PledgeStatementImport.MapRoutes(app);
 PledgeAppRepayImport.MapRoutes(app);
 DebtModule.MapRoutes(app);

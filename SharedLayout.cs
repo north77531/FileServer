@@ -19,6 +19,7 @@ public static class SharedLayout
             ("/stocks/dividends", "歷史配息", "dividends"),
             ("/stocks/snapshots", "市值快照", "snapshots"),
             ("/stocks/returns",   "含息報酬", "returns"),
+            ("/stocks/financials", "金融股預估", "financials"),
             ("/stocks/pledge",    "質借",   "pledge"),
             ("/stocks/plan",      "執行計劃", "plan"),
         ],
