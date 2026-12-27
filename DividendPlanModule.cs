@@ -1,16 +1,10 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
 
-// 執行計劃：把賺錢的持股換成季配息 ETF、再以 ETF 質借一定成數的試算與步驟
+// 執行計劃：把 5880 全部換成 006208，再以 006208 質借一定成數加碼的試算（每年配股配息、斷頭風險、步驟、成本與稅）
 public static class DividendPlanModule
 {
-    static readonly string[] DefaultEtfs = ["00919", "0056", "00878"];
-    static readonly Dictionary<string, string> KnownNames = new()
-    {
-        ["00919"] = "群益台灣精選高息", ["0056"] = "元大高股息", ["00878"] = "國泰永續高股息",
-        ["00713"] = "元大台灣高息低波", ["00918"] = "大華優利高填息30", ["00915"] = "凱基優選高股息30",
-        ["00929"] = "復華台灣科技優息", ["00940"] = "元大台灣價值高息", ["0050"] = "元大台灣50",
-    };
+    const string SrcCode = "5880", DstCode = "006208";
 
     // FinMind 資料快取 12 小時，避免每次開頁都打 API
     static readonly ConcurrentDictionary<string, (DateTime At, object Data)> Cache = new();
@@ -28,8 +22,9 @@ public static class DividendPlanModule
         await ctx.Response.WriteAsync(SharedLayout.Page("執行計劃", "stocks", "plan", Body));
     }
 
-    record DivEv(string Ex, string Pay, decimal Cash);
-    record YearRow(int Year, decimal Cash, int N, decimal AvgClose, decimal EndClose, decimal? Yield, decimal? TotalReturn, bool Partial);
+    // Cash／Stock：每股現金股利、每股股票股利（元，面額 10 元 → 配股率 = Stock ÷ 10）
+    record DivEv(string Ex, string Pay, decimal Cash, decimal Stock);
+    record YearRow(int Year, decimal Cash, decimal Stock, int N, decimal AvgClose, decimal EndClose, decimal? Yield, decimal? TotalReturn, bool Partial);
 
     static async Task<T?> Cached<T>(string key, Func<Task<T?>> load) where T : class
     {
@@ -52,10 +47,15 @@ public static class DividendPlanModule
             var list = new List<DivEv>();
             foreach (var e in arr.EnumerateArray())
             {
-                var ex = S(e, "CashExDividendTradingDate");
                 var cash = D(e, "CashEarningsDistribution") + D(e, "CashStatutorySurplus");
-                if (ex.Length < 10 || ex.StartsWith("0000") || cash <= 0) continue;
-                list.Add(new DivEv(ex[..10], S(e, "CashDividendPaymentDate") is var p && p.Length >= 10 && !p.StartsWith("0000") ? p[..10] : "", cash));
+                var stock = D(e, "StockEarningsDistribution") + D(e, "StockStatutorySurplus");
+                static bool Real(string d) => d.Length >= 10 && !d.StartsWith("0000");
+                // 除權、除息可能不同天（或分成兩筆）：以有值的那個日期為準
+                var ex = S(e, "CashExDividendTradingDate");
+                if (cash <= 0 || !Real(ex)) { cash = 0; ex = S(e, "StockExDividendTradingDate"); }
+                if (!Real(ex) || (cash <= 0 && stock <= 0)) continue;
+                var pay = S(e, "CashDividendPaymentDate");
+                list.Add(new DivEv(ex[..10], Real(pay) ? pay[..10] : "", cash, stock));
             }
             return list.OrderBy(x => x.Ex).ToList();
         }
@@ -88,11 +88,12 @@ public static class DividendPlanModule
                 var end = list[^1].Close;
                 var yearDivs = divs.Where(x => x.Ex.StartsWith(g.Key.ToString())).ToList();
                 var cash = yearDivs.Sum(x => x.Cash);
+                var stock = yearDivs.Sum(x => x.Stock);
                 // 上市第一年不完整：不算殖利率與含息報酬
                 bool firstYear = prevEnd == null && list[0].Date.Substring(5, 2) != "01";
-                rows.Add(new YearRow(g.Key, cash, yearDivs.Count, Math.Round(avg, 2), end,
+                rows.Add(new YearRow(g.Key, cash, stock, yearDivs.Count, Math.Round(avg, 2), end,
                     firstYear ? null : Math.Round(cash / avg * 100, 2),
-                    prevEnd is decimal pe ? Math.Round((end + cash - pe) / pe * 100, 2) : null,
+                    prevEnd is decimal pe ? Math.Round((end * (1 + stock / 10) + cash - pe) / pe * 100, 2) : null,
                     g.Key == DateTime.Today.Year || firstYear));
                 prevEnd = end;
             }
@@ -101,10 +102,8 @@ public static class DividendPlanModule
         catch { return null; }
     });
 
-    static async Task<IResult> GetData(string? etfs, IHttpClientFactory f)
+    static async Task<IResult> GetData(IHttpClientFactory f)
     {
-        var etfList = (etfs ?? string.Join(",", DefaultEtfs)).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Where(c => c.All(char.IsLetterOrDigit)).Distinct().Take(6).ToList();
         var holdings = StocksModule.CurrentHoldings()
             .Where(h => h.Shares > 0)
             .Select(h => new { code = h.Code, name = h.Name, shares = h.Shares, cost = h.Cost }).ToList();
@@ -112,24 +111,16 @@ public static class DividendPlanModule
             .Select(p => new { code = p.StockCode, name = p.StockName, shares = p.Shares, principal = p.Principal, rate = p.Rate,
                 interestSince = p.InterestSince, accumulatedInterest = p.AccumulatedInterest, custody = p.CustodyAccount }).ToList();
 
-        var codes = holdings.Select(h => h.code).Concat(etfList).Distinct().ToList();
+        var codes = holdings.Select(h => h.code).Concat([SrcCode, DstCode]).Distinct().ToList();
         var divTasks = codes.ToDictionary(c => c, c => FetchDivs(c, f));
         await Task.WhenAll(divTasks.Values);
-        var divs = divTasks.ToDictionary(kv => kv.Key, kv => (object?)kv.Value.Result?.Select(d => new { ex = d.Ex, pay = d.Pay, cash = d.Cash }));
+        var divs = divTasks.ToDictionary(kv => kv.Key, kv => (object?)kv.Value.Result?.Select(d => new { ex = d.Ex, pay = d.Pay, cash = d.Cash, stock = d.Stock }));
 
-        var etfStats = new List<object>();
-        foreach (var code in etfList)
-        {
-            var dv = divTasks[code].Result ?? [];
-            var years = await FetchYearly(code, dv, f);
-            etfStats.Add(new
-            {
-                code,
-                name = KnownNames.GetValueOrDefault(code) ?? holdings.FirstOrDefault(h => h.code == code)?.name ?? code,
-                years = years?.Select(y => new { year = y.Year, cash = y.Cash, n = y.N, avgClose = y.AvgClose, endClose = y.EndClose, yld = y.Yield, tr = y.TotalReturn, partial = y.Partial })
-            });
-        }
-        return Results.Json(new { holdings, pledges, divs, etfs = etfStats, etfList, taxBaseline = LoadBaseline() });
+        var years = new Dictionary<string, object?>();
+        foreach (var code in new[] { SrcCode, DstCode })
+            years[code] = (await FetchYearly(code, divTasks[code].Result ?? [], f))?.Select(y => new
+            { year = y.Year, cash = y.Cash, stock = y.Stock, n = y.N, avgClose = y.AvgClose, endClose = y.EndClose, yld = y.Yield, tr = y.TotalReturn, partial = y.Partial });
+        return Results.Json(new { holdings, pledges, divs, years, taxBaseline = LoadBaseline() });
     }
 
     // 報稅基準存在 DATA_DIR（Fly volume），不放進 repo
@@ -169,47 +160,59 @@ td.num,th.num{text-align:right}
 .note{font-size:.8rem;color:#888;margin:8px 0}
 .warn{background:#fff7e6;border:1px solid #ffd591;border-radius:8px;padding:10px 14px;font-size:.88rem;margin:12px 0}
 .muted{color:#999}
-.yl-wrap{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:14px}
+.mr-danger{color:#c00;font-weight:700}.mr-warn{color:#c77700;font-weight:700}.mr-ok{color:#080}
+tr.sum td{font-weight:600;background:#f8f8f8}
 </style>
-<h1>🗺️ 季配息 ETF 轉換執行計劃</h1>
+<h1>🗺️ 5880 換 006208＋質借加碼執行計劃</h1>
 <div id='loading' class='loading'>載入持股、質借與配息資料中…</div>
 <div id='app' style='display:none'>
 
 <div class='params'>
-  <div class='field'><label>質借成數（%，以 ETF 市值計）</label><input type='number' id='p-ratio' value='30' step='5' min='0' max='60'></div>
+  <div class='field'><label>質借成數（%，以質押的 006208 市值計）</label><input type='number' id='p-ratio' value='30' step='5' min='0' max='60'></div>
+  <div class='field'><label>質借再買輪數</label><select id='p-rounds'>
+    <option value='1'>1 輪（質借一次買進）</option><option value='2'>2 輪（買到的再質借）</option><option value='3'>3 輪</option></select></div>
   <div class='field'><label>質借利率（%）</label><input type='number' id='p-rate' value='3.92' step='0.01'></div>
+  <div class='field'><label>追繳線（整戶維持率 %）</label><input type='number' id='p-call' value='130' step='5' min='100'></div>
+  <div class='field'><label>新質借放在哪一戶</label><select id='p-acct'></select></div>
   <div class='field'><label>手續費折數（2.8 = 2.8 折）</label><input type='number' id='p-disc' value='2.8' step='0.1'></div>
-  <div class='field'><label>配息估算基準</label><select id='p-basis'>
-    <option value='ttm'>近四次配息平均</option>
-    <option value='latest'>最新一次配息</option>
-    <option value='avg3'>近 3 年平均殖利率 × 現價</option>
-  </select></div>
-  <div class='field'><label>每月目標（萬）</label><input type='number' id='p-target' value='100' step='10'></div>
-  <div class='field'><label>ETF 配息中須課稅比例（%）</label><input type='number' id='p-taxable' value='65' step='5'></div>
+  <div class='field'><label>5880、006208 配息估算基準</label><select id='p-basis'>
+    <option value='ttm'>近一年實際配發</option>
+    <option value='avg3'>近 3 個完整年度平均殖利率 × 現價</option></select></div>
+  <div class='field'><label>006208 配息中須課稅比例（%）</label><input type='number' id='p-taxable' value='100' step='5' min='0' max='100'></div>
 </div>
 
-<h2>① 要賣出的持股</h2>
-<p class='note'>預設勾選「現價高於成本均價」的持股；虧損中的不勾。0050 等可自行勾選調整，結果即時重算。</p>
-<div class='table-wrap'><table id='sell-tbl'><thead><tr>
-  <th>賣</th><th>股票</th><th class='num'>張數</th><th class='num'>其中質借</th><th class='num'>成本均價</th><th class='num'>現價</th><th class='num'>損益</th>
-  <th class='num'>賣出淨額</th><th class='num'>應償還質借</th><th class='num'>還款後可領</th></tr></thead><tbody></tbody><tfoot></tfoot></table></div>
-
-<h2>② 結果摘要</h2>
+<h2>① 結果摘要</h2>
 <div class='plan-grid' id='summary'></div>
-<div id='gap'></div>
 
-<h2>③ 買進配置（每次配息金額拉齊，三檔錯開月份 → 每月都有一檔發）</h2>
-<div class='table-wrap'><table id='buy-tbl'><thead><tr>
-  <th>ETF</th><th>發息月份</th><th class='num'>現價</th><th class='num'>每次配息（估）</th><th class='num'>年化殖利率</th>
-  <th class='num'>買進張數</th><th class='num'>買進金額</th><th class='num'>每次領息</th><th class='num'>可質借（成數）</th></tr></thead><tbody></tbody><tfoot></tfoot></table></div>
+<h2>② 換股與質借買進</h2>
+<div class='table-wrap'><table id='swap-tbl'><thead><tr><th>項目</th><th class='num'>張數</th><th class='num'>價格</th><th class='num'>金額</th><th>說明</th></tr></thead><tbody></tbody></table></div>
 
-<h2>④ 執行步驟（依序）</h2>
+<h2>③ 每年配股配息（換股前 vs 換股後）</h2>
+<div class='table-wrap'><table id='div-tbl'><thead><tr><th>股票</th><th class='num'>每股現金</th><th class='num'>每股配股（元）</th>
+  <th class='num'>換股前張數</th><th class='num'>現金股利</th><th class='num'>配股（張）</th><th class='num'>配股市值</th>
+  <th class='num'>換股後張數</th><th class='num'>現金股利</th><th class='num'>配股（張）</th><th class='num'>配股市值</th></tr></thead><tbody></tbody></table></div>
+<p class='note'>其他持股一律用近一年實際配發。配股市值以現價計，未扣除權後股價下修；006208 只配現金、不配股。</p>
+<h3 style='font-size:1rem'>歷年殖利率套用到這次換股的規模</h3>
+<div class='table-wrap'><table id='hist-tbl'><thead><tr><th>年度</th><th class='num'>5880 現金</th><th class='num'>5880 配股</th><th class='num'>5880 殖利率（含配股）</th><th class='num'>不換：全年價值</th>
+  <th class='num'>006208 現金</th><th class='num'>006208 殖利率</th><th class='num'>換後：全年現金</th><th class='num'>5880 含息報酬</th><th class='num'>006208 含息報酬</th></tr></thead><tbody></tbody></table></div>
+<p class='note'>殖利率 = 當年現金股利 ÷ 當年均價（5880 另加配股率 = 配股 ÷ 10）；金額 = 該年殖利率 × 目前 5880 市值／換股後 006208 市值，均未扣利息與稅。今年為至今數字。資料來源 FinMind。</p>
+
+<h2>④ 質借斷頭風險</h2>
+<div id='risk-note'></div>
+<div class='table-wrap'><table id='acct-tbl'><thead><tr><th>集保帳戶</th><th>擔保品</th><th class='num'>擔保市值</th><th class='num'>應償還</th><th class='num'>換股前維持率</th><th class='num'>換股後維持率</th><th class='num'>一致下跌多少觸及追繳</th></tr></thead><tbody></tbody></table></div>
+<h3 style='font-size:1rem'>壓力測試：所有股票同幅下跌（換股後）</h3>
+<div class='table-wrap'><table id='stress-tbl'><thead></thead><tbody></tbody></table></div>
+<h3 style='font-size:1rem'>歷史重演：近 7 年大盤跌逾 10% 的波段（換股後）</h3>
+<div class='table-wrap'><table id='ep-tbl'><thead></thead><tbody><tr><td class='muted'>計算歷史波段中…（第一次約需數十秒）</td></tr></tbody></table></div>
+<p class='note'>追繳以同一集保帳戶的整戶維持率（擔保市值 ÷ 應償還）判斷。低於追繳線未在期限內補足，券商可處分擔保品（斷頭）。「需還款」為把維持率補回追繳線的現金；未計未質借庫存可補的擔保品。歷史波段用各股當時實際跌幅，當時未上市者以相對大盤比例推估。</p>
+
+<h2>⑤ 執行步驟（依序）</h2>
 <div class='steps' id='steps'></div>
 
-<h2>⑤ 轉換成本</h2>
+<h2>⑥ 轉換成本</h2>
 <div class='table-wrap'><table id='cost-tbl'><thead><tr><th>項目</th><th class='num'>金額</th><th>說明</th></tr></thead><tbody></tbody></table></div>
 
-<h2>⑥ 一整年領息與報稅估算</h2>
+<h2>⑦ 一整年領息與報稅估算</h2>
 <details class='params' style='display:block'>
   <summary style='cursor:pointer;font-size:.9rem;color:#0055cc'>報稅基準（填去年度「綜合所得稅稅額估算表」，採本人薪資分開計稅）</summary>
   <div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px 14px;margin-top:10px'>
@@ -222,248 +225,279 @@ td.num,th.num{text-align:right}
   <button class='btn btn-sm' onclick='saveBaseline(this)'>儲存</button> <span id='tb-msg' class='note'></span>
   <p class='note'>股利以外的其他所得、免稅額、扣除額視為不變；只把股利換成換股後的金額重算。資料存在網站資料夾，不會進 GitHub。</p>
 </details>
-<div class='table-wrap'><table id='tax-tbl'><thead><tr><th>項目</th><th class='num'>金額</th><th>說明</th></tr></thead><tbody></tbody></table></div>
-
-<h2>⑦ 各 ETF 歷年殖利率表現</h2>
-<p class='note'>殖利率 = 當年除息的現金股利合計 ÷ 當年平均收盤價；含息報酬 = （年底收盤 + 當年現金股利 − 前一年底收盤）÷ 前一年底收盤。今年為至今數字。資料來源 FinMind。</p>
-<div class='yl-wrap' id='yields'></div>
+<div class='table-wrap'><table id='tax-tbl'><thead><tr><th>項目</th><th class='num'>不換股</th><th class='num'>換股後</th><th class='num'>差額</th><th>說明</th></tr></thead><tbody></tbody></table></div>
 
 <p class='note'>※ 僅為試算，不構成投資建議。股價取盤中即時價；手續費以 0.1425% × 折數計、未計最低 20 元；證交稅股票 0.3%、ETF 0.1%。質借利息、可借成數與維持率以元大證金核貸為準。稅額以本人薪資分開計稅、股利擇優（併入綜所稅或 28% 分開計稅）試算，級距用 114 年度；實際請以國稅局試算為準。</p>
 </div>
 
 <script>
-let D = null, prices = {}, checked = {};
+let D = null, prices = {};
 const $ = id => document.getElementById(id);
 const fmt = n => (n == null || isNaN(n)) ? '—' : Math.round(n).toLocaleString('zh-TW');
 const fmt2 = n => (n == null || isNaN(n)) ? '—' : Number(n).toFixed(2);
 const wan = n => (n == null || isNaN(n)) ? '—' : (n / 10000).toLocaleString('zh-TW', {maximumFractionDigits: 1}) + ' 萬';
 const pct = n => (n == null || isNaN(n)) ? '—' : n.toFixed(2) + '%';
+const SRC = '5880', DST = '006208', DST_NAME = '富邦台50';
 const isEtf = c => c.startsWith('00');
 const today = new Date();
 const daysDiff = s => Math.max(0, Math.floor((today - new Date(s)) / 86400000));
 const owedOf = p => p.principal + (p.accumulatedInterest || 0) + p.principal * p.rate / 100 / 365 * daysDiff(p.interestSince);
 const v = id => parseFloat($(id).value) || 0;
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+const acctOf = p => p.custody || '（未填）';
+const SEPARATE = '006208 新質借（獨立帳戶）';
+let hist = null;
 
 async function init() {
-  D = await (await fetch('/api/stocks/plan/data')).json();
-  const codes = [...new Set([...D.holdings.map(h => h.code), ...D.etfList])].join(',');
-  try { prices = await (await fetch('/api/stocks/prices?codes=' + codes)).json(); } catch (e) {}
-  for (const h of D.holdings) checked[h.code] = !D.etfList.includes(h.code) && prices[h.code] && prices[h.code] * h.shares * 1000 > h.cost;
+  const res = await fetch('/api/stocks/plan/data');
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  D = await res.json();
+  const src = D.holdings.find(h => h.code === SRC);
+  if (!src) { $('loading').textContent = '目前庫存沒有 5880，無需換股。'; return; }
+  const codes = [...new Set([...D.holdings.map(h => h.code), ...D.pledges.map(p => p.code), SRC, DST])];
+  try { prices = await (await fetch('/api/stocks/prices?codes=' + codes.join(','))).json(); } catch (e) {}
+  // 即時價抓不到時，5880／006208 退回 FinMind 最近收盤價
+  for (const c of [SRC, DST]) if (!prices[c] && D.years[c]?.length) prices[c] = D.years[c].at(-1).endClose;
+  if (!prices[SRC] || !prices[DST]) throw new Error('抓不到 5880 或 006208 的股價，請稍後重新整理');
+
+  // 新質借預設放在 5880 質借本金最多的那一戶
+  const by = {};
+  for (const p of D.pledges) by[acctOf(p)] = (by[acctOf(p)] || 0) + (p.code === SRC ? p.principal : 0);
+  $('p-acct').innerHTML = Object.keys(by).sort((a, b) => by[b] - by[a]).concat(SEPARATE).map(a => `<option>${esc(a)}</option>`).join('');
+
   $('loading').style.display = 'none'; $('app').style.display = '';
   document.querySelectorAll('.params input,.params select').forEach(el => el.addEventListener('input', render));
-  renderYields();
   fillBaseline();
+  render();
+  try {
+    const r = await fetch('/api/stocks/pledge/hist-ratio?codes=' + codes.join(','));
+    hist = r.ok ? await r.json() : {error: 'HTTP ' + r.status};
+  } catch (e) { hist = {error: e.message}; }
   render();
 }
 
-function etfQuarter(code, basis, price) {
-  const ev = (D.divs[code] || []);
-  if (!ev.length) return null;
-  if (basis === 'latest') return ev[ev.length - 1].cash;
-  if (basis === 'avg3') {
-    const e = D.etfs.find(x => x.code === code);
-    const ys = (e?.years || []).filter(y => !y.partial && y.yld != null).slice(-3);
-    if (!ys.length) return null;
-    const perYear = Math.max(1, Math.round(ys.reduce((a, y) => a + y.n, 0) / ys.length));
-    return ys.reduce((a, y) => a + y.yld, 0) / ys.length / 100 * price / perYear;
-  }
-  const last = ev.slice(-4);
-  return last.reduce((a, x) => a + x.cash, 0) / last.length;
-}
-function payMonths(code) {
-  const ev = (D.divs[code] || []).slice(-4);
-  const ms = [...new Set(ev.map(x => +((x.pay || x.ex).slice(5, 7))))].sort((a, b) => a - b);
-  return ms.length ? ms.join('、') + ' 月' : '—';
-}
-function payPerYear(code) {
+// 近一年（350 天，避免同一期配息算到兩次）的每股現金、每股配股
+function ttm(code) {
   const cut = new Date(today.getTime() - 350 * 86400000);
-  const n = (D.divs[code] || []).filter(x => new Date(x.ex) > cut).length;
-  return n || 4;
+  const ev = (D.divs[code] || []).filter(x => new Date(x.ex) > cut && new Date(x.ex) <= today);
+  return {cash: ev.reduce((a, x) => a + x.cash, 0), stock: ev.reduce((a, x) => a + x.stock, 0), n: ev.filter(x => x.cash > 0).length || 1};
 }
-function ttmCash(code) {
-  const cut = new Date(today.getTime() - 350 * 86400000);
-  return (D.divs[code] || []).filter(x => new Date(x.ex) > cut).reduce((a, x) => a + x.cash, 0);
+function perShare(code) {
+  const t = ttm(code);
+  if ($('p-basis').value !== 'avg3' || (code !== SRC && code !== DST)) return t;
+  const ys = (D.years[code] || []).filter(y => !y.partial && y.yld != null).slice(-3);
+  if (!ys.length) return t;
+  const avg = f => ys.reduce((a, y) => a + f(y), 0) / ys.length;
+  return {cash: avg(y => y.yld) / 100 * prices[code], stock: avg(y => y.stock), n: Math.max(1, Math.round(avg(y => y.n)))};
 }
 
 function render() {
-  const r = v('p-ratio') / 100, rate = v('p-rate') / 100, fee = 0.001425 * v('p-disc') / 10;
-  const basis = $('p-basis').value, target = v('p-target') * 10000, taxable = v('p-taxable') / 100;
+  const r = v('p-ratio') / 100, rate = v('p-rate') / 100, fee = 0.001425 * v('p-disc') / 10, call = v('p-call') || 130;
+  const pS = prices[SRC], pD = prices[DST], h = D.holdings.find(x => x.code === SRC);
+  const srcLoans = D.pledges.filter(p => p.code === SRC), keepLoans = D.pledges.filter(p => p.code !== SRC);
 
-  // ── 賣出 ──
-  const pledgeBy = {};
-  for (const p of D.pledges) (pledgeBy[p.code] = pledgeBy[p.code] || []).push(p);
-  let tb = '', tot = {gross: 0, fee: 0, tax: 0, net: 0, owed: 0, gain: 0, curInt: 0};
-  const sells = [];
-  for (const h of D.holdings) {
-    const price = prices[h.code], ps = pledgeBy[h.code] || [];
-    const pl = ps.reduce((a, p) => a + p.shares, 0), owed = ps.reduce((a, p) => a + owedOf(p), 0);
-    const gross = price ? price * h.shares * 1000 : 0, f = gross * fee, t = gross * (isEtf(h.code) ? 0.001 : 0.003), net = gross - f - t;
-    const gain = gross - h.cost, avg = h.cost / h.shares / 1000;
-    const on = !!checked[h.code];
-    if (on) {
-      sells.push({...h, price, pledgedLots: pl, pledges: ps, owed, net});
-      tot.gross += gross; tot.fee += f; tot.tax += t; tot.net += net; tot.owed += owed; tot.gain += net - h.cost;
-      tot.curInt += ps.reduce((a, p) => a + p.principal * p.rate / 100, 0);
-    }
-    tb += `<tr style='${on ? '' : 'color:#999'}'><td><input type='checkbox' style='width:auto' ${on ? 'checked' : ''} onchange="checked['${h.code}']=this.checked;render()"></td>
-      <td>${h.code} ${h.name}</td><td class='num'>${fmt(h.shares)}</td><td class='num'>${pl ? fmt(pl) : '—'}</td>
-      <td class='num'>${fmt2(avg)}</td><td class='num'>${price ? fmt2(price) : '—'}</td>
-      <td class='num ${gain >= 0 ? 'pos' : 'neg'}'>${price ? fmt(gain) + ` (${(gain / h.cost * 100).toFixed(1)}%)` : '—'}</td>
-      <td class='num'>${fmt(net)}</td><td class='num'>${owed ? fmt(owed) : '—'}</td><td class='num'>${fmt(net - owed)}</td></tr>`;
+  // ── 賣出 5880、償還其質借 ──
+  const gross = pS * h.shares * 1000, sellFee = gross * fee, sellTax = gross * 0.003, net = gross - sellFee - sellTax;
+  const owed = srcLoans.reduce((a, p) => a + owedOf(p), 0), cash = net - owed;
+
+  // ── 買 006208：現金先買，質借所得（含上輪零頭）再買；每一輪只拿上一輪買到的去質押 ──
+  const unit = pD * 1000 * (1 + fee), buys = [];
+  let left = Math.max(0, cash), loan = 0, pledged = 0;
+  const buy = src => { const lots = Math.floor(left / unit); left -= lots * unit; buys.push({src, lots, amt: lots * 1000 * pD}); return lots; };
+  let last = buy('還款後現金');
+  for (let i = 1; i <= +$('p-rounds').value && r > 0 && last > 0; i++) {
+    const l = Math.floor(last * 1000 * pD * r / 1000) * 1000;
+    buys[buys.length - 1].loan = l;
+    loan += l; pledged += last; left += l;
+    last = buy(`第 ${i} 輪質借`);
   }
-  $('sell-tbl').tBodies[0].innerHTML = tb;
-  $('sell-tbl').tFoot.innerHTML = `<tr><td></td><td>合計（勾選）</td><td></td><td></td><td></td><td></td><td class='num ${tot.gain >= 0 ? 'pos' : 'neg'}'>${fmt(tot.gain)}</td><td class='num'>${fmt(tot.net)}</td><td class='num'>${fmt(tot.owed)}</td><td class='num'>${fmt(tot.net - tot.owed)}</td></tr>`;
-  const cash = tot.net - tot.owed;
+  const lots = buys.reduce((a, b) => a + b.lots, 0), buyAmt = lots * 1000 * pD, buyFee = buyAmt * fee;
 
-  // ── 買進配置：每次配息金額相同 ──
-  const etfs = D.etfList.map(c => {
-    const price = prices[c], q = price ? etfQuarter(c, basis, price) : null;
-    return {code: c, name: D.etfs.find(e => e.code === c)?.name || c, price, q, n: payPerYear(c)};
-  }).filter(e => e.price && e.q);
-  const unitCost = etfs.reduce((a, e) => a + e.price / e.q, 0);         // 每次配息 1 元所需市值合計
-  const X = cash > 0 ? cash / (1 + fee - r) : 0;                       // 現金 + 質借 r·X = X·(1+手續費)
-  const M = unitCost ? X / unitCost : 0;
-  let bt = '', buyTot = 0, perPay = 0, loanCap = 0, annualDiv = 0;
-  for (const e of etfs) {
-    e.lots = Math.floor(M / e.q / 1000);
-    e.amt = e.lots * 1000 * e.price;
-    e.pay = e.lots * 1000 * e.q;
-    buyTot += e.amt; perPay += e.pay; annualDiv += e.pay * e.n; loanCap += e.amt * r;
-    bt += `<tr><td>${e.code} ${e.name}</td><td>${payMonths(e.code)}</td><td class='num'>${fmt2(e.price)}</td><td class='num'>${fmt2(e.q)}</td>
-      <td class='num'>${pct(e.q * e.n / e.price * 100)}</td><td class='num'>${fmt(e.lots)}</td><td class='num'>${fmt(e.amt)}</td><td class='num'>${fmt(e.pay)}</td><td class='num'>${fmt(e.amt * r)}</td></tr>`;
-  }
-  const buyFee = buyTot * fee, loan = Math.floor(loanCap / 1000) * 1000;
-  $('buy-tbl').tBodies[0].innerHTML = bt;
-  $('buy-tbl').tFoot.innerHTML = `<tr><td>合計</td><td></td><td></td><td></td><td class='num'>${pct(annualDiv / buyTot * 100)}</td><td></td><td class='num'>${fmt(buyTot)}</td><td class='num'>${fmt(perPay)}</td><td class='num'>${fmt(loan)}</td></tr>`;
+  // ── 配股配息 ──
+  const rows = D.holdings.map(x => ({code: x.code, name: x.name, before: x.shares, after: x.code === SRC ? 0 : x.shares + (x.code === DST ? lots : 0)}));
+  if (!rows.some(x => x.code === DST)) rows.push({code: DST, name: DST_NAME, before: 0, after: lots});
+  for (const x of rows) Object.assign(x, perShare(x.code), {price: prices[x.code] || 0});
+  const sum = side => rows.reduce((a, x) => {
+    const n = x[side] * 1000;
+    a.cash += x.cash * n; a.stockVal += x.stock / 10 * n * x.price; a.stockLots += x.stock / 10 * x[side];
+    return a;
+  }, {cash: 0, stockVal: 0, stockLots: 0});
+  const B = sum('before'), A = sum('after');
+  const intOf = ps => ps.reduce((a, p) => a + p.principal * p.rate / 100, 0);
+  B.int = intOf(D.pledges); A.int = intOf(keepLoans) + loan * rate;
 
-  const newInt = loan * rate, monthly = annualDiv / 12, netMonthly = (annualDiv - newInt) / 12;
+  const S = {r, rate, fee, call, pS, pD, h, srcLoans, keepLoans, gross, sellFee, sellTax, net, owed, cash, buys, left, loan, pledged, lots, buyAmt, buyFee, rows, B, A};
+  renderSwap(S); renderDivs(S);
+  const minTrig = renderRisk(S);
+  renderSteps(S); renderCost(S);
+  const tax = renderTax(S);
+
   const card = (l, val, cls) => `<div class='card'><div class='lbl'>${l}</div><div class='val ${cls || ''}'>${val}</div></div>`;
-  $('summary').innerHTML = card('賣出淨額', wan(tot.net)) + card('償還質借', wan(tot.owed)) + card('還款後現金', wan(cash))
-    + card(`ETF 質借 ${v('p-ratio')}%`, wan(loan)) + card('買進 ETF 總額', wan(buyTot))
-    + card('每月領息（平均）', wan(monthly), 'pos') + card('每年新質借利息', wan(newInt)) + card('扣利息後每月淨領', wan(netMonthly), 'pos');
-  const needX = target * unitCost, needCash = needX * (1 + fee - r);
-  $('gap').innerHTML = monthly >= target
-    ? `<div class='warn' style='background:#f0fff4;border-color:#9ae6b4'>✅ 已達每月 ${wan(target)} 目標。</div>`
-    : `<div class='warn'>⚠️ 距每月 ${wan(target)} 目標還差 <b>${wan(target - monthly)}</b>／月。以此基準需買進 ETF 約 ${wan(needX)}，在質借 ${v('p-ratio')}% 下需還款後現金約 <b>${wan(needCash)}</b>（目前 ${wan(cash)}，差 ${wan(needCash - cash)}）。</div>`;
-
-  renderSteps(sells, etfs, r, fee, cash, loan);
-  renderCost(tot, buyFee, newInt, loan, rate);
-  renderTax(sells, etfs, annualDiv, taxable, newInt);
+  $('summary').innerHTML = card('賣出 5880 淨額', wan(net)) + card('償還 5880 質借', wan(owed)) + card('還款後現金', wan(cash), cash < 0 ? 'mr-danger' : '')
+    + card(`006208 質借 ${v('p-ratio')}%`, wan(loan)) + card('買進 006208', `${fmt(lots)} 張`)
+    + card('全部持股年領現金（前 → 後）', `${wan(B.cash)} → ${wan(A.cash)}`) + card('全部質借年利息（前 → 後）', `${wan(B.int)} → ${wan(A.int)}`)
+    + card('稅、健保、利息後年淨額（含配股，前 → 後）', `${wan(tax.before)} → ${wan(tax.after)}`)
+    + card('006208 單獨追繳價', pledged ? `${fmt2(loan * call / 100 / (pledged * 1000))} 元` : '—')
+    + card('最弱帳戶再跌多少追繳', minTrig == null ? '—' : pct(minTrig), minTrig == null ? '' : minTrig < 10 ? 'mr-danger' : minTrig < 20 ? 'mr-warn' : 'mr-ok');
 }
 
-function renderSteps(sells, etfs, r, fee, cash, loan) {
-  let html = '', n = 1;
-  const free = sells.map(s => ({...s, free: s.shares - s.pledgedLots})).filter(s => s.free > 0);
-  let avail = free.reduce((a, s) => a + s.free * 1000 * s.price * (1 - fee - (isEtf(s.code) ? 0.001 : 0.003)), 0);
-  html += `<div class='step'><h3>步驟 ${n++}：賣出「未質借」的部位（T 日）</h3><ul>${free.map(s => `<li>賣出 <b>${s.code} ${s.name} ${fmt(s.free)} 張</b>（約 ${wan(s.free * 1000 * s.price)}）</li>`).join('') || '<li class="muted">無</li>'}</ul>
-    <div class='note'>T+2 交割入帳約 ${wan(avail)}。注意：這些股票目前也是 0050 等質借部位的「未質借擔保緩衝」，賣出後若大盤下跌，只能用現金補繳。</div></div>`;
+function renderSwap(S) {
+  const gain = S.net - S.h.cost, pl = S.srcLoans.reduce((a, p) => a + p.shares, 0);
+  const row = (a, l, p, m, n, c) => `<tr class='${c || ''}'><td>${a}</td><td class='num'>${l == null ? '' : fmt(l)}</td><td class='num'>${p == null ? '' : fmt2(p)}</td><td class='num'>${fmt(m)}</td><td class='muted'>${n}</td></tr>`;
+  $('swap-tbl').tBodies[0].innerHTML =
+    row('賣出 5880 合庫金（全部）', S.h.shares, S.pS, S.net, `成本 ${fmt2(S.h.cost / S.h.shares / 1000)}，已扣手續費、證交稅；實現損益 <span class='${gain >= 0 ? 'pos' : 'neg'}'>${fmt(gain)}</span>`)
+    + row('償還 5880 質借本息', pl, null, -S.owed, `${S.srcLoans.length} 筆；質押中的股票須先還款才能撥回賣出`)
+    + row('還款後現金', null, null, S.cash, S.cash < 0 ? '<b class="mr-danger">賣股金額不足以還清質借，計劃不可行</b>' : '', 'sum')
+    + S.buys.map(b => row(`買進 006208（${b.src}）`, b.lots, S.pD, b.amt, b.loan ? `質押後借出 ${fmt(b.loan)}` : '不再質押，可當補繳擔保品')).join('')
+    + row('006208 合計', S.lots, S.pD, S.buyAmt, `其中質押 ${fmt(S.pledged)} 張、未質押 ${fmt(S.lots - S.pledged)} 張；新質借 ${fmt(S.loan)}；剩餘零頭 ${fmt(S.left)}`, 'sum');
+}
 
-  // 依維持率低→高逐筆還款解除質押，撥回後再賣，直到全部處理完
-  const loans = sells.flatMap(s => s.pledges.map(p => ({...p, price: s.price, name: s.name, owed: owedOf(p), mr: s.price * p.shares * 1000 / owedOf(p)}))).sort((a, b) => a.mr - b.mr);
-  let round = 1, guard = 0;
-  while (loans.length && guard++ < 30) {
-    const batch = [];
-    for (let i = 0; i < loans.length;) {
-      if (loans[i].owed <= avail) { avail -= loans[i].owed; batch.push(loans.splice(i, 1)[0]); } else i++;
+function renderDivs(S) {
+  const n1 = x => x ? x.toFixed(1) : '—', side = (x, k) => {
+    const n = x[k] * 1000, sl = x.stock / 10 * x[k];
+    return `<td class='num'>${fmt(x[k])}</td><td class='num'>${fmt(x.cash * n)}</td><td class='num'>${n1(sl)}</td><td class='num'>${sl ? fmt(sl * 1000 * x.price) : '—'}</td>`;
+  };
+  const tot = T => `<td></td><td class='num'>${fmt(T.cash)}</td><td class='num'>${n1(T.stockLots)}</td><td class='num'>${fmt(T.stockVal)}</td>`;
+  const span = (l, b, a) => `<tr class='sum'><td colspan='3'>${l}</td><td colspan='4' class='num'>${fmt(b)}</td><td colspan='4' class='num'>${fmt(a)}</td></tr>`;
+  $('div-tbl').tBodies[0].innerHTML = S.rows.map(x => `<tr><td>${esc(x.code)} ${esc(x.name)}</td><td class='num'>${fmt2(x.cash)}</td><td class='num'>${x.stock ? fmt2(x.stock) : '—'}</td>${side(x, 'before')}${side(x, 'after')}</tr>`).join('')
+    + `<tr class='sum'><td colspan='3'>合計</td>${tot(S.B)}${tot(S.A)}</tr>`
+    + span('質借利息（年）', -S.B.int, -S.A.int) + span('現金股利扣利息', S.B.cash - S.B.int, S.A.cash - S.A.int)
+    + span('現金＋配股市值扣利息', S.B.cash + S.B.stockVal - S.B.int, S.A.cash + S.A.stockVal - S.A.int);
+
+  const mvS = S.h.shares * 1000 * S.pS, d = Object.fromEntries((D.years[DST] || []).map(y => [y.year, y]));
+  $('hist-tbl').tBodies[0].innerHTML = (D.years[SRC] || []).slice().reverse().map(y => {
+    const e = d[y.year], ys = y.yld == null ? null : y.yld + y.stock * 10;
+    return `<tr${y.partial ? " class='muted'" : ''}><td>${y.year}${y.year === today.getFullYear() ? '（至今）' : ''}</td><td class='num'>${fmt2(y.cash)}</td><td class='num'>${fmt2(y.stock)}</td><td class='num'>${pct(ys)}</td><td class='num'>${fmt(ys / 100 * mvS)}</td>
+      <td class='num'>${fmt2(e?.cash)}</td><td class='num'>${pct(e?.yld)}</td><td class='num'>${e?.yld == null ? '—' : fmt(e.yld / 100 * S.buyAmt)}</td><td class='num'>${pct(y.tr)}</td><td class='num'>${pct(e?.tr)}</td></tr>`;
+  }).join('') || "<tr><td colspan='10' class='muted'>無資料</td></tr>";
+}
+
+// 依集保帳戶彙總擔保品；drop(code) 回傳跌幅（0～1）
+function accounts(S, after) {
+  const m = new Map(), add = (a, code, shares, owed) => {
+    if (!m.has(a)) m.set(a, {name: a, owed: 0, lots: {}});
+    const g = m.get(a); g.owed += owed; g.lots[code] = (g.lots[code] || 0) + shares;
+  };
+  for (const p of after ? S.keepLoans : D.pledges) add(acctOf(p), p.code, p.shares, owedOf(p));
+  if (after && S.pledged) add($('p-acct').value, DST, S.pledged, S.loan);
+  return [...m.values()];
+}
+const mvOf = (a, drop) => Object.entries(a.lots).reduce((t, [c, l]) => t + l * 1000 * (prices[c] || 0) * (1 - (drop ? drop(c) : 0)), 0);
+
+function renderRisk(S) {
+  const call = S.call, k = call / 100, bef = accounts(S, false), aft = accounts(S, true);
+  const missing = [...new Set([...bef, ...aft].flatMap(a => Object.keys(a.lots)))].filter(c => !prices[c]);
+  const mr = (a, drop) => a && a.owed > 0 ? mvOf(a, drop) / a.owed * 100 : null;
+  const mrTd = x => `<td class='num'>${x == null ? '—' : `<span class='${x < call ? 'mr-danger' : x < call + 10 ? 'mr-warn' : 'mr-ok'}'>${x.toFixed(0)}%${x < call ? ' ⚠️' : ''}</span>`}</td>`;
+  const trig = a => (1 - k * a.owed / mvOf(a)) * 100;
+  const names = [...new Set([...bef, ...aft].map(a => a.name))];
+  $('acct-tbl').tBodies[0].innerHTML = names.map(n => {
+    const b = bef.find(a => a.name === n), a = aft.find(x => x.name === n);
+    return `<tr><td>${esc(n)}</td><td>${a ? Object.entries(a.lots).map(([c, l]) => `${esc(c)} ${fmt(l)} 張`).join('、') : '已全部還清'}</td><td class='num'>${a ? fmt(mvOf(a)) : '—'}</td><td class='num'>${a ? fmt(a.owed) : '—'}</td>${mrTd(mr(b))}${mrTd(mr(a))}<td class='num'>${a ? (trig(a) <= 0 ? '已低於追繳線' : pct(trig(a))) : '—'}</td></tr>`;
+  }).join('') || "<tr><td colspan='7' class='muted'>沒有質借</td></tr>";
+
+  const px = S.pledged ? S.loan * k / (S.pledged * 1000) : null, pxAll = S.lots ? S.loan * k / (S.lots * 1000) : null;
+  const weak = aft.slice().sort((x, y) => trig(x) - trig(y))[0];
+  $('risk-note').innerHTML = (missing.length ? `<div class='warn'>⚠️ 抓不到 ${missing.map(esc).join('、')} 的股價，該股以 0 元計，維持率會失真，請重新整理。</div>` : '')
+    + (px == null ? '' : `<div class='warn'>006208 新質借<b>單獨看</b>：原始維持率 ${fmt(S.pledged * 1000 * S.pD / S.loan * 100)}%，跌到 <b>${fmt2(px)} 元</b>（−${pct((1 - px / S.pD) * 100)}）才觸及 ${call}%；若把未質押的 006208 也補進去，可撐到 ${fmt2(pxAll)} 元（−${pct((1 - pxAll / S.pD) * 100)}）。`
+      + (weak ? `<br>但追繳看<b>整戶</b>：換股後最先觸及的是「${esc(weak.name)}」，全部擔保品一致下跌 <b>${pct(Math.max(0, trig(weak)))}</b> 就追繳。` : '') + '</div>');
+
+  const head = first => `<tr>${first}${aft.map(a => `<th class='num'>${esc(a.name)} 維持率</th><th class='num'>需還款</th>`).join('')}</tr>`;
+  const cells = drop => aft.map(a => { const x = mr(a, drop); return mrTd(x) + `<td class='num'>${x != null && x < call ? fmt(a.owed - mvOf(a, drop) / k) : '—'}</td>`; }).join('');
+  $('stress-tbl').tHead.innerHTML = head(`<th>跌幅</th><th class='num'>006208 股價</th>`);
+  $('stress-tbl').tBodies[0].innerHTML = [0, 10, 20, 30, 40, 50, 60].map(d => `<tr><td>${d ? `−${d}%` : "現價"}</td><td class='num'>${fmt2(S.pD * (1 - d / 100))}</td>${cells(() => d / 100)}</tr>`).join('');
+
+  if (hist) {
+    if (hist.error || !hist.episodes) $('ep-tbl').tBodies[0].innerHTML = `<tr><td class='muted'>歷史波段計算失敗：${esc(hist.error || '無資料')}</td></tr>`;
+    else {
+      const dropIn = (c, ep) => { const s = hist.stocks[c], e = s?.episodes?.find(x => x.peak === ep.peak); return (e ? e.drop : ep.drop * (s?.ratio ?? 1)) / 100; };
+      $('ep-tbl').tHead.innerHTML = head(`<th>波段</th><th class='num'>大盤</th><th class='num'>006208</th>`);
+      $('ep-tbl').tBodies[0].innerHTML = hist.episodes.map(ep => `<tr><td>${ep.peak} ～ ${ep.trough}</td><td class='num'>−${ep.drop}%</td><td class='num'>${pct(-dropIn(DST, ep) * 100)}</td>${cells(c => dropIn(c, ep))}</tr>`).join('') || "<tr><td class='muted'>近 7 年沒有跌逾 10% 的波段</td></tr>";
     }
-    if (!batch.length) {
-      html += `<div class='step'><h3>步驟 ${n++}：資金不足以還下一筆</h3><div class='warn'>剩 ${loans.length} 筆質借（最小一筆應償還 ${wan(Math.min(...loans.map(l => l.owed)))}）現金不夠。可向元大證金申請「擔保品賣出還款」，或以自有資金先還。</div></div>`;
-      break;
-    }
-    const lots = {}; let proceeds = 0;
-    for (const b of batch) { lots[b.code] = (lots[b.code] || 0) + b.shares; proceeds += b.shares * 1000 * b.price * (1 - fee - (isEtf(b.code) ? 0.001 : 0.003)); }
-    html += `<div class='step'><h3>步驟 ${n++}：第 ${round} 輪還款解除質押 → 撥回後賣出</h3><ul>
-      <li>向元大證金還款 <b>${batch.length} 筆</b>，合計 ${wan(batch.reduce((a, b) => a + b.owed, 0))}（維持率低的先還）：${batch.map(b => `${b.code} ${b.shares} 張`).join('、')}</li>
-      <li>擔保品撥回證券帳戶後賣出：${Object.entries(lots).map(([c, l]) => `<b>${c} ${fmt(l)} 張</b>`).join('、')}，T+2 入帳約 ${wan(proceeds)}</li></ul></div>`;
-    avail += proceeds; round++;
   }
+  return weak ? Math.max(0, trig(weak)) : null;
+}
 
-  // 買進 ETF：先用現金買，交割後拿去質借，再買，直到總額
-  const fr = [];
-  let left = 1;
-  for (let i = 0; i < 3 && r > 0; i++) { fr.push((1 - r) * Math.pow(r, i)); left -= fr[i]; }
-  fr.push(left);
-  const total = etfs.reduce((a, e) => a + e.lots, 0);
-  const used = Object.fromEntries(etfs.map(e => [e.code, 0]));
-  const rounds = r > 0 ? fr : [1];
-  rounds.forEach((f, i) => {
-    const last = i === rounds.length - 1;
-    const parts = etfs.map(e => { const l = last ? e.lots - used[e.code] : Math.round(e.lots * f); used[e.code] += l; return {e, l}; }).filter(x => x.l > 0);
-    if (!parts.length) return;
-    const amt = parts.reduce((a, x) => a + x.l * 1000 * x.e.price, 0);
-    html += `<div class='step'><h3>步驟 ${n++}：${i === 0 ? '用還款後現金' : `用第 ${i} 次質借款`}買進 ETF</h3><ul>
-      ${parts.map(x => `<li>買進 <b>${x.e.code} ${x.e.name} ${fmt(x.l)} 張</b>（約 ${wan(x.l * 1000 * x.e.price)}）</li>`).join('')}
-      ${!last || r === 0 ? '' : ''}</ul>
-      ${r > 0 && !last ? `<div class='note'>T+2 交割後，把這批 ETF 匯撥到元大證金質借 ${Math.round(r * 100)}%，約可借 ${wan(amt * r)}，再進行下一步。</div>` : ''}</div>`;
-  });
-  if (r > 0) html += `<div class='step'><h3>步驟 ${n++}：最後一批 ETF 匯撥質借，確認總借款</h3><ul><li>ETF 質借合計約 <b>${wan(loan)}</b>，原始維持率約 ${fmt(1 / r * 100)}%</li><li>元大證金快馬貸 0056、00878、00919 為精選標的（3.92% 起，2026/12/30 專案結束後依 2027 年公告）</li></ul></div>`;
-  html += `<div class='step'><h3>步驟 ${n++}：記帳</h3><ul><li>在「新增交易」補登每筆賣出／買進；在「質借」頁登記還款與新借款，庫存與維持率才會正確</li></ul></div>`;
+function renderSteps(S) {
+  let html = '', n = 1;
+  const step = (t, items, note) => html += `<div class='step'><h3>步驟 ${n++}：${t}</h3><ul>${items.map(i => `<li>${i}</li>`).join('')}</ul>${note ? `<div class='note'>${note}</div>` : ''}</div>`;
+  const perLot = S.pS * 1000 * (1 - S.fee - 0.003);
+  const free = Math.max(0, S.h.shares - S.srcLoans.reduce((a, p) => a + p.shares, 0));
+  let avail = free * perLot;
+  if (free) step('賣出未質借的 5880（T 日）', [`賣出 <b>5880 ${fmt(free)} 張</b>，T+2 入帳約 ${wan(avail)}`]);
+  // 依維持率低→高逐筆還款，撥回後再賣
+  const loans = S.srcLoans.map(p => ({...p, owed: owedOf(p)})).sort((a, b) => a.shares / a.owed - b.shares / b.owed);
+  while (loans.length) {
+    const batch = [];
+    for (let i = 0; i < loans.length;) if (loans[i].owed <= avail) { avail -= loans[i].owed; batch.push(loans.splice(i, 1)[0]); } else i++;
+    const direct = !batch.length, set = direct ? loans.splice(0) : batch;
+    const l = set.reduce((a, b) => a + b.shares, 0), o = set.reduce((a, b) => a + b.owed, 0), list = set.map(b => `${esc(acctOf(b))} ${fmt(b.shares)} 張（${wan(b.owed)}）`).join('、');
+    if (direct) {
+      step('以賣出款償還剩餘 5880 質借', [`剩 ${set.length} 筆、應償還 ${wan(o)}：${list}`, `手上現金 ${wan(avail)} 不夠先還任何一筆：向證金公司洽詢「擔保品賣出還款」，或先用自有資金墊還最小的一筆（${wan(Math.min(...set.map(b => b.owed)))}）再逐筆滾動`, `<b>5880 ${fmt(l)} 張</b>賣出淨額約 ${wan(l * perLot)}`], '能否賣出還款、作業天數以證金公司規定為準，動手前先電話確認。');
+      avail += l * perLot - o;
+    } else {
+      step('還款解除質押 → 撥回後賣出', [`還款 <b>${set.length} 筆</b>，合計 ${wan(o)}：${list}`, `撥回後賣出 <b>5880 ${fmt(l)} 張</b>，T+2 入帳約 ${wan(l * perLot)}`]);
+      avail += l * perLot;
+    }
+  }
+  for (const b of S.buys) if (b.lots) step(`用${b.src}買進 006208`, [`買進 <b>006208 ${fmt(b.lots)} 張</b>（約 ${wan(b.amt)}）`].concat(b.loan ? [`交割後把這 ${fmt(b.lots)} 張匯撥質押，借 ${Math.round(S.r * 100)}% ＝ <b>${wan(b.loan)}</b>`] : []));
+  step('預留補繳空間並記帳', [`未質押的 006208 ${fmt(S.lots - S.pledged)} 張不要再拿去借，當作補繳擔保品`, '在「新增交易」補登賣出／買進，在「質借」頁登記還款與新借款']);
   $('steps').innerHTML = html;
 }
 
-function renderCost(tot, buyFee, newInt, loan, rate) {
+function renderCost(S) {
+  const one = S.sellFee + S.sellTax + S.buyFee, oldInt = S.srcLoans.reduce((a, p) => a + p.principal * p.rate / 100, 0), newInt = S.loan * S.rate;
   const rows = [
-    ['賣出手續費', tot.fee, '0.1425% × 折數'],
-    ['證券交易稅', tot.tax, '股票 0.3%、ETF 0.1%'],
-    ['買進手續費', buyFee, '0.1425% × 折數'],
-    ['一次性轉換成本合計', tot.fee + tot.tax + buyFee, '約佔賣出金額 ' + (tot.gross ? ((tot.fee + tot.tax + buyFee) / tot.gross * 100).toFixed(2) : 0) + '%'],
-    ['還掉的質借，每年省下利息', -tot.curInt, '依各筆目前利率'],
-    ['新 ETF 質借，每年利息', newInt, `${wan(loan)} × ${(rate * 100).toFixed(2)}%`],
-    ['每年利息淨增減', newInt - tot.curInt, '負數 = 每年少付'],
+    ['賣出手續費', S.sellFee, '0.1425% × 折數'], ['證券交易稅', S.sellTax, '股票 0.3%'], ['買進手續費', S.buyFee, '0.1425% × 折數'],
+    ['一次性轉換成本合計', one, `約佔賣出金額 ${(one / S.gross * 100).toFixed(2)}%`, 1],
+    ['還掉 5880 質借，每年省下利息', -oldInt, '依各筆目前利率'], ['006208 新質借，每年利息', newInt, `${wan(S.loan)} × ${(S.rate * 100).toFixed(2)}%`],
+    ['每年利息淨增減', newInt - oldInt, '負數 = 每年少付', 1],
   ];
-  $('cost-tbl').tBodies[0].innerHTML = rows.map(([a, b, c], i) => `<tr${i === 3 || i === 6 ? " style='font-weight:600;background:#f8f8f8'" : ''}><td>${a}</td><td class='num'>${fmt(b)}</td><td class='muted'>${c}</td></tr>`).join('')
-    + `<tr><td colspan='3' class='note'>另有：集保匯撥費、匯費等小額費用未計；換股期間可能錯過一次除息（例如剛除息的 ETF 要等下一季）。</td></tr>`;
+  $('cost-tbl').tBodies[0].innerHTML = rows.map(([a, b, c, s]) => `<tr class='${s ? 'sum' : ''}'><td>${a}</td><td class='num'>${fmt(b)}</td><td class='muted'>${c}</td></tr>`).join('');
 }
 
-function renderTax(sells, etfs, annualEtf, taxable, newInt) {
-  const keep = D.holdings.filter(h => !checked[h.code]);
-  const keepDiv = keep.map(h => ({h, amt: ttmCash(h.code) * h.shares * 1000}));
-  const keepTot = keepDiv.reduce((a, x) => a + x.amt, 0);
-  const gross = annualEtf + keepTot;
-  const taxBase = annualEtf * taxable + keepTot;
-  // 二代健保：每次給付 ≥ 2 萬才扣 2.11%
-  let nhi = 0;
-  for (const e of etfs) if (e.pay * taxable >= 20000) nhi += e.pay * taxable * 0.0211 * e.n;
-  for (const x of keepDiv) { const n = payPerYear(x.h.code), per = x.amt / n; if (per >= 20000) nhi += per * 0.0211 * n; }
-
-  // 綜所稅：本人薪資分開計稅（固定），其餘所得淨額 = 基準年度的「不含本人薪資所得淨額」− 基準年度股利 + 新股利
-  const b = D.taxBaseline || {};
-  const hasBase = b.salaryTax > 0 || b.nonSalaryNet > 0;
-  const credit = d => Math.min(d * 0.085, 80000);
-  const rowsTax = [];
-  let divTax;
-  if (hasBase) {
-    const other = b.nonSalaryNet - b.dividends;                     // 股利以外的其他所得淨額（扣完免稅額、扣除額）
-    const lastYear = b.salaryTax + Math.max(0, progressiveTax(b.nonSalaryNet) - credit(b.dividends));
-    const noDiv = b.salaryTax + progressiveTax(other);
-    const combined = b.salaryTax + Math.max(0, progressiveTax(other + taxBase) - credit(taxBase));
-    const separate = b.salaryTax + progressiveTax(other) + taxBase * 0.28;
-    const best = Math.min(combined, separate);
-    divTax = best - noDiv;
-    rowsTax.push(
-      ['不含本人薪資所得淨額（換股後）', other + taxBase, `基準 ${fmt(b.nonSalaryNet)} − 基準股利 ${fmt(b.dividends)} + 新股利 ${fmt(taxBase)}；適用 ${bracketOf(other + taxBase)} 級距`],
-      ['A. 股利併入綜所稅（可抵減 8.5%，上限 8 萬）', combined, `本人薪資分開計稅 ${fmt(b.salaryTax)} + 其餘累進稅 − 抵減 ${fmt(credit(taxBase))}`],
-      ['B. 股利分開計稅 28%', separate, `本人薪資 ${fmt(b.salaryTax)} + 其他所得累進稅 + 股利 × 28%`],
-      [`應納稅額（採 ${combined <= separate ? 'A' : 'B'}，較低者）`, best, `基準年度 ${b.year || ''} 為 ${fmt(lastYear)}，增加 ${fmt(best - lastYear)}`],
-      ['減：扣繳稅額', -b.withholding, '假設薪資扣繳與基準年度相同'],
-      ['應自行繳納稅額', best - b.withholding, `基準年度 ${b.year || ''} 為 ${fmt(lastYear - b.withholding)}`],
-    );
-  } else {
-    divTax = taxBase * 0.28;
-    rowsTax.push(['股利稅額（暫以 28% 估）', divTax, '請在上方填入去年度稅額估算表的數字，改用薪資分開計稅＋股利合併計稅精算']);
+// 單一情境（before／after）的稅、健保與實拿
+function taxOf(S, side) {
+  const taxable = v('p-taxable') / 100, T = side === 'before' ? S.B : S.A, b = D.taxBaseline || {};
+  let base = 0, nhi = 0;
+  for (const x of S.rows) {
+    const n = x[side] * 1000, cash = x.cash * n * (x.code === DST ? taxable : 1), stock = x.stock * n;   // 配股以面額計入股利所得
+    base += cash + stock;
+    // 二代健保：單次給付 ≥ 2 萬才扣 2.11%（配股與當次現金併計）
+    if ((cash + stock) / x.n >= 20000) nhi += (cash + stock) * 0.0211;
   }
-  const net = gross - divTax - nhi - newInt;
+  const credit = d => Math.min(d * 0.085, 80000);
+  const o = {gross: T.cash, stockVal: T.stockVal, base, nhi, int: T.int, hasBase: b.salaryTax > 0 || b.nonSalaryNet > 0};
+  if (o.hasBase) {
+    // 本人薪資分開計稅（固定），其餘所得淨額 = 基準年度 − 基準股利 + 本情境股利
+    const other = b.nonSalaryNet - b.dividends;
+    o.net = other + base;
+    o.combined = b.salaryTax + Math.max(0, progressiveTax(o.net) - credit(base));
+    o.separate = b.salaryTax + progressiveTax(other) + base * 0.28;
+    o.best = Math.min(o.combined, o.separate);
+    o.divTax = o.best - b.salaryTax - progressiveTax(other);
+    o.due = o.best - b.withholding;
+  } else o.divTax = base * 0.28;
+  o.take = o.gross + o.stockVal - o.divTax - nhi - o.int;
+  return o;
+}
+
+function renderTax(S) {
+  const b = taxOf(S, 'before'), a = taxOf(S, 'after');
   const rows = [
-    ['ETF 配息（年）', annualEtf, etfs.map(e => `${e.code} ${fmt(e.pay)} × ${e.n} 次`).join('、')],
-    ...keepDiv.map(x => [`保留 ${x.h.code} ${x.h.name} 配息（年）`, x.amt, `${fmt(x.h.shares)} 張 × 近一年現金股利 ${fmt2(ttmCash(x.h.code))} 元`]),
-    ['領息總額（年）', gross, ''],
-    ['須申報股利所得（估）', taxBase, `ETF 以 ${Math.round(taxable * 100)}% 計（扣收益平準金／資本利得），個股全額`],
-    ...rowsTax,
-    ['二代健保補充保費', nhi, '單次給付 ≥ 2 萬，課稅部分 × 2.11%，發放時扣'],
-    ['質借利息（年）', newInt, '個人不可抵稅'],
-    ['扣股利相關稅、健保、利息後實拿（年）', net, `平均每月 ${wan(net / 12)}；股利相關稅 = 應納稅額 − 沒有股利時的稅額 = ${fmt(divTax)}`],
+    ['現金股利（年）', 'gross', '全部持股'], ['配股市值（年）', 'stockVal', '以現價計'],
+    ['須申報股利所得（估）', 'base', '006208 依上方課稅比例，個股現金全額、配股按面額 10 元', 1],
+    ...(a.hasBase ? [
+      ['不含本人薪資所得淨額', 'net', `基準年度扣掉基準股利，再加上本情境股利；換股後適用 ${bracketOf(a.net) || '0%'} 級距`],
+      ['A. 股利併入綜所稅', 'combined', '可抵減 8.5%，上限 8 萬'], ['B. 股利分開計稅 28%', 'separate', ''],
+      ['應納稅額（A、B 取低）', 'best', '', 1], ['應自行繳納稅額', 'due', '假設扣繳與基準年度相同', 1],
+    ] : []),
+    ['股利相關稅額', 'divTax', a.hasBase ? '應納稅額 − 沒有股利時的稅額' : '暫以 28% 估；請在上方填入去年度稅額估算表精算'],
+    ['二代健保補充保費', 'nhi', '單次給付 ≥ 2 萬，× 2.11%'], ['質借利息（年）', 'int', '全部質借；個人不可抵稅'],
+    ['扣稅、健保、利息後淨額（含配股市值）', 'take', `換股後平均每月 ${wan(a.take / 12)}`, 1],
   ];
-  $('tax-tbl').tBodies[0].innerHTML = rows.map(([a, b, c]) => `<tr${/總額|實拿|須申報|應自行繳納|應納稅額/.test(a) ? " style='font-weight:600;background:#f8f8f8'" : ''}><td>${a}</td><td class='num'>${fmt(b)}</td><td class='muted'>${c}</td></tr>`).join('');
+  $('tax-tbl').tBodies[0].innerHTML = rows.map(([l, k, n, s]) => `<tr class='${s ? 'sum' : ''}'><td>${l}</td><td class='num'>${fmt(b[k])}</td><td class='num'>${fmt(a[k])}</td><td class='num'>${fmt(a[k] - b[k])}</td><td class='muted'>${n}</td></tr>`).join('');
+  return {before: b.take, after: a.take};
 }
 
 // 綜合所得稅累進稅率（114 年度級距）
@@ -489,19 +523,6 @@ async function saveBaseline(btn) {
     $('tb-msg').textContent = '已儲存';
   } catch (e) { $('tb-msg').textContent = '儲存失敗：' + e.message; }
   btn.disabled = false;
-}
-
-function renderYields() {
-  $('yields').innerHTML = D.etfs.map(e => {
-    const ys = (e.years || []).slice().reverse();
-    const full = ys.filter(y => !y.partial && y.yld != null);
-    const avg = arr => arr.length ? arr.reduce((a, y) => a + y.yld, 0) / arr.length : null;
-    return `<div><h3 style='margin:4px 0 8px;font-size:1rem'>${e.code} ${e.name} <span class='muted' style='font-size:.8rem'>近3年平均 ${pct(avg(full.slice(0, 3)))}・近5年 ${pct(avg(full.slice(0, 5)))}</span></h3>
-      <div class='table-wrap'><table><thead><tr><th>年度</th><th class='num'>現金股利</th><th class='num'>次數</th><th class='num'>年均價</th><th class='num'>殖利率</th><th class='num'>含息報酬</th></tr></thead><tbody>
-      ${ys.map(y => `<tr${y.partial ? " class='muted'" : ''}><td>${y.year}${y.partial ? (y.year === today.getFullYear() ? '（至今）' : '（上市首年）') : ''}</td><td class='num'>${fmt2(y.cash)}</td><td class='num'>${y.n}</td><td class='num'>${fmt2(y.avgClose)}</td>
-        <td class='num'>${pct(y.yld)}</td><td class='num ${y.tr >= 0 ? 'pos' : 'neg'}'>${pct(y.tr)}</td></tr>`).join('') || "<tr><td colspan='6' class='muted'>無資料</td></tr>"}
-      </tbody></table></div></div>`;
-  }).join('');
 }
 
 init().catch(e => { $('loading').textContent = '載入失敗：' + e; });
