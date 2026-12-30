@@ -19,18 +19,19 @@ public static class TotalReturnModule
         await ctx.Response.WriteAsync(SharedLayout.Page("含息報酬", "stocks", "returns", Body));
     }
 
-    record Window(decimal Total, decimal Cagr);
-    record Result(string Code, string First, string Last, List<string> Splits,
+    internal record Window(decimal Total, decimal Cagr);
+    internal record Result(string Code, string First, string Last, List<string> Splits,
         Window? W10, Window? W5, Window? W3, Window? W1, Window Since, decimal SinceYears,
-        decimal Mdd, string MddAt, Dictionary<int, decimal> Years, bool CurrentYearPartial);
+        decimal Mdd, string MddAt, Dictionary<int, decimal> Years, bool CurrentYearPartial, decimal LastClose);
 
-    static async Task<Result?> Compute(string code, IHttpClientFactory f)
+    // since：起算日，未指定時取近 11 年
+    internal static async Task<Result?> Compute(string code, IHttpClientFactory f, string? since = null)
     {
-        if (Cache.TryGetValue(code, out var c) && DateTime.UtcNow - c.At < TimeSpan.FromHours(12)) return (Result)c.Data;
+        if (Cache.TryGetValue(code + since, out var c) && DateTime.UtcNow - c.At < TimeSpan.FromHours(12)) return (Result)c.Data;
         try
         {
             var client = f.CreateClient("finmind");
-            var start = $"{DateTime.Today.Year - 11}-12-01";
+            var start = since ?? $"{DateTime.Today.Year - 11}-12-01";
             var pTask = client.GetStringAsync($"/api/v4/data?dataset=TaiwanStockPrice&data_id={code}&start_date={start}");
             var dTask = client.GetStringAsync($"/api/v4/data?dataset=TaiwanStockDividend&data_id={code}&start_date={start}");
             await Task.WhenAll(pTask, dTask);
@@ -122,8 +123,8 @@ public static class TotalReturnModule
             var sinceYrs = (lastDate - DateTime.Parse(first.D)).TotalDays / 365.25;
             var res = new Result(code, first.D, last.D, splits, Win(10), Win(5), Win(3), Win(1),
                 new Window(R((last.V / first.V - 1) * 100), R((Math.Pow(last.V / first.V, 1 / sinceYrs) - 1) * 100)),
-                Math.Round((decimal)sinceYrs, 1), R(mdd * 100), mddAt, years, last.D[5..] != "12-31");
-            Cache[code] = (DateTime.UtcNow, res);
+                Math.Round((decimal)sinceYrs, 1), R(mdd * 100), mddAt, years, last.D[5..] != "12-31", (decimal)prices[^1].C);
+            Cache[code + since] = (DateTime.UtcNow, res);
             return res;
         }
         catch { return null; }

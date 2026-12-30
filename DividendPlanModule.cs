@@ -23,7 +23,7 @@ public static class DividendPlanModule
     }
 
     // Cash／Stock：每股現金股利、每股股票股利（元，面額 10 元 → 配股率 = Stock ÷ 10）
-    record DivEv(string Ex, string Pay, decimal Cash, decimal Stock);
+    internal record DivEv(string Ex, string Pay, decimal Cash, decimal Stock);
     record YearRow(int Year, decimal Cash, decimal Stock, int N, decimal AvgClose, decimal EndClose, decimal? Yield, decimal? TotalReturn, bool Partial);
 
     static async Task<T?> Cached<T>(string key, Func<Task<T?>> load) where T : class
@@ -34,7 +34,7 @@ public static class DividendPlanModule
         return v;
     }
 
-    static async Task<List<DivEv>?> FetchDivs(string code, IHttpClientFactory f) => await Cached($"div:{code}", async () =>
+    internal static async Task<List<DivEv>?> FetchDivs(string code, IHttpClientFactory f) => await Cached($"div:{code}", async () =>
     {
         try
         {

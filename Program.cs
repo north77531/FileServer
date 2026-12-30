@@ -54,6 +54,7 @@ WorkLogModule.MapRoutes(app);
 LifeModule.MapRoutes(app);
 SubscriptionModule.MapRoutes(app);
 IncomeTaxModule.MapRoutes(app);
+RetirementModule.MapRoutes(app);
 ExportModule.MapRoutes(app);
 StampCardModule.MapRoutes(app);
 WhyKidsModule.MapRoutes(app);
