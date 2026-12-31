@@ -83,10 +83,45 @@ tr.cur td{background:#eef4ff;font-weight:600}
 .legend i{display:inline-block;width:14px;height:3px;border-radius:2px;margin-right:6px;vertical-align:middle}
 .tip{position:absolute;pointer-events:none;background:#fff;border:1px solid #ccc;border-radius:6px;box-shadow:0 3px 12px rgba(0,0,0,.15);padding:8px 10px;font-size:.8rem;line-height:1.6;white-space:nowrap;display:none}
 #hold-tbl input{width:auto}
+#cp-tbl{font-variant-numeric:tabular-nums}
+#cp-tbl th,#cp-tbl td{border:1px solid #cfd6de;padding:4px;text-align:right;white-space:nowrap;font-size:.8rem}
+#cp-tbl th{background:#dcebf7;color:#333;text-align:left;white-space:normal;vertical-align:bottom}
+#cp-tbl td.total{color:#d0021b}
+#cp-tbl tr.retire td{background:#fbe0d8}
+#cp-tbl tr.goal td:nth-child(3){background:#d8f0dd;font-weight:700}
+.wrap-check{display:flex;align-items:center;gap:8px;margin:0;padding:9px 0}
+.wrap-check input{width:auto}
+details.more{margin-top:28px}
+details.more>summary{cursor:pointer;color:#0055cc;font-weight:600;padding:10px 0}
 </style>
 <h1>🏖️ 退休計畫</h1>
 <div id='loading' class='loading'>載入庫存、質借與歷史報酬中…（第一次約需數秒）</div>
 <div id='app' style='display:none'>
+<p id='cp-sum' style='margin:12px 0;line-height:1.7'></p>
+<div class='table-wrap' style='max-height:none'><table id='cp-tbl'><thead></thead><tbody></tbody></table></div>
+<p class='note' id='cp-note'></p>
+
+<h2>表格條件</h2>
+<div class='params' id='cp-params'>
+  <div class='field'><label>起始市值（萬元，空白＝目前庫存）</label><input type='number' id='cp-mv' step='100' min='0'></div>
+  <div class='field'><label>起始借款（萬元，空白＝目前質借）</label><input type='number' id='cp-debt' step='100' min='0'></div>
+  <div class='field'><label>Rate of Return（%）</label><input type='number' id='cp-r' value='10' step='0.5'></div>
+  <div class='field'><label>每年自有資金（萬元）</label><input type='number' id='cp-own' value='0' step='50' min='0'></div>
+  <div class='field'><label>Percentage 借款比例（%）</label><input type='number' id='cp-pct' value='20' step='5' min='0' max='100'></div>
+  <div class='field'><label>退休年齡（當年仍投入）</label><input type='number' id='cp-ret' value='50' min='1'></div>
+  <div class='field'><label>退休後每年花費（萬元）</label><input type='number' id='cp-spend' value='0' step='60' min='0'></div>
+  <div class='field'><label>試算到幾歲</label><input type='number' id='cp-end' value='65' min='1' max='110'></div>
+  <div class='field'><label>我的出生年（西元）</label><input type='number' id='cp-by' min='1920' max='2100'></div>
+  <div class='field'><label>小孩 1 名字</label><input id='cp-n1' maxlength='20'></div>
+  <div class='field'><label>小孩 1 出生年</label><input type='number' id='cp-b1' min='1950' max='2100'></div>
+  <div class='field'><label>小孩 2 名字</label><input id='cp-n2' maxlength='20'></div>
+  <div class='field'><label>小孩 2 出生年</label><input type='number' id='cp-b2' min='1950' max='2100'></div>
+  <label class='wrap-check'><input type='checkbox' id='cp-int'>扣除質借利息</label>
+</div>
+<div class='actions'><button class='btn btn-sm' onclick='save(this)'>儲存條件</button><button class='btn btn-sm btn-outline' onclick="exportTableToExcel('cp-tbl','退休計畫',{btn:this})">⬇ 下載Excel</button><span id='cp-msg' class='note'></span></div>
+
+<details class='more' id='more'><summary>進階試算：換股步驟、質借成數比較、歷史重演、大跌測試</summary>
+<p class='note'>以下用另一組條件（含稅費、利息、換股成本），年數會和上面的表不同。</p>
 <div id='alerts'></div>
 <div class='cards' id='summary'></div>
 
@@ -133,6 +168,7 @@ tr.cur td{background:#eef4ff;font-weight:600}
 <div class='table-wrap'><table id='sens-tbl'><thead></thead><tbody></tbody></table></div>
 <p class='note'>表內為依「達標算法」算出的達標年數，其他條件同上。</p>
 
+</details>
 <p class='note'>※ 依假設條件的試算，不構成投資建議；過去報酬不代表未來。賣股手續費以 0.1425%、證交稅以股票 0.3%／ETF 0.1% 計。維持率以全部持股都能當擔保品計算，實際以各集保帳戶已質押的股票為準，會更早觸及追繳。質借成數、利率、期限與展期以證金公司核貸為準。質借以外的貸款（信貸、房貸）未計入。</p>
 </div>
 <script>
@@ -146,6 +182,7 @@ const big = n => !ok(n) ? '—' : Math.abs(n) >= 1e8 ? (n / 1e8).toFixed(2) + ' 
 const pct = (n, d = 1) => ok(n) ? n.toFixed(d) + '%' : '—';
 const MAX = 60, FEE = 0.001425, Y0 = new Date().getFullYear(), M0 = new Date().getMonth() + 1;
 const IDS = [...document.querySelectorAll('#params input,#params select')].map(e => e.id);
+const CP = [...document.querySelectorAll('#cp-params input')].map(e => e.id);
 const cagr = c => { const r = D.info[c]?.ret; return r ? (r.w10 ?? r.since).cagr : null; };
 const yld = c => ok(D.info[c]?.cash) && px[c] ? D.info[c].cash / px[c] : 0;
 
@@ -163,6 +200,7 @@ async function init() {
   rateOptions();
   const s = D.settings || {};
   for (const id of IDS) if (s[id] != null) $(id).value = s[id];
+  for (const id of CP) if (s[id] != null) { if ($(id).type === 'checkbox') $(id).checked = s[id] === '1'; else $(id).value = s[id]; }
   rateOptions();
   if (s.rmode && [...$('rmode').options].some(o => o.value === s.rmode)) $('rmode').value = s.rmode;
   const saved = s.caps ? JSON.parse(s.caps) : {};
@@ -172,9 +210,11 @@ async function init() {
     return `<tr><td><input type='checkbox' data-code='${esc(h.code)}' aria-label='${esc(h.code)} 計入市值型 ETF' ${cap[h.code] ? 'checked' : ''}></td><td>${esc(h.code)} ${esc(h.name)}</td><td class='num'>${fmt(h.shares)}</td><td class='num'>${px[h.code] ? px[h.code].toFixed(2) : "<span class='danger'>抓不到</span>"}</td><td class='num'>${fmt(h.shares * 1000 * px[h.code])}</td><td class='num'>${pct(cagr(h.code))} <span class='muted'>${r ? (r.w10 ? '10 年' : r.sinceYears + ' 年') : ''}</span></td><td class='num'>${pct(yld(h.code) * 100)}</td></tr>`; }).join('')
     || "<tr><td colspan='7' class='muted'>目前沒有庫存</td></tr>";
   $('hold-tbl').addEventListener('change', e => { if (e.target.dataset.code) { cap[e.target.dataset.code] = e.target.checked; render(); } });
-  IDS.forEach(id => $(id).addEventListener('input', () => { if (id === 'etf') rateOptions(); render(); }));
+  IDS.forEach(id => $(id).addEventListener('input', () => { if (id === 'etf') rateOptions(); render(); if (id === 'target' || id === 'rate') compound(); }));
+  CP.forEach(id => $(id).addEventListener('input', compound));
+  $('more').addEventListener('toggle', () => { if ($('more').open) render(); });
   $('loading').style.display = 'none'; $('app').style.display = '';
-  render();
+  compound(); render();
 }
 
 function rateOptions() {
@@ -247,6 +287,43 @@ function replay(P) {
 }
 const yr = n => n && isFinite(n) ? `${n} 年` : `${MAX} 年內未達`;
 const when = n => n ? `${Y0 + n} 年 ${M0} 月` : `${MAX} 年內未達`;
+
+// 複利表（欄位與公式同 Excel「Compounding」）：
+// Revenue = 市值×報酬率；Total = 市值＋Revenue invest＋自有資金；Borrow =（Revenue invest＋自有資金）×比例；次年市值 = Total＋Re-Invest
+function compoundRows() {
+  const P = params(), or = (id, d) => $(id).value.trim() === '' ? d : v(id) * 1e4;
+  const by = v('cp-by'), ret = v('cp-ret'), end = v('cp-end'), n = by ? Math.min(90, Math.max(1, by + end - Y0 + 1)) : 28;
+  const r = v('cp-r') / 100, pc = v('cp-pct') / 100, own = v('cp-own') * 1e4, spend = v('cp-spend') * 1e4, withInt = $('cp-int').checked;
+  let mv = or('cp-mv', P.E + P.O), debt = or('cp-debt', P.L);
+  const rows = [];
+  for (let k = 0; k < n; k++) {
+    const y = Y0 + k, age = by ? y - by : null, retired = age != null && age > ret;
+    const rev = mv * r, spent = retired ? spend : 0, H = retired ? 0 : own, interest = debt * P.rate;
+    const inv = rev - spent - (withInt ? interest : 0), total = mv + inv + H, bor = Math.max(0, inv + H) * pc;
+    debt += bor;
+    rows.push({y, age, mv, r, rev, spent, interest, inv, H, total, pc, bor, debt, retireYear: age != null && age === ret});
+    mv = Math.max(0, total + bor);
+  }
+  return {rows, P, withInt};
+}
+function compound() {
+  const {rows, P, withInt} = compoundRows(), goal = v('target') * 1e4;
+  const kids = [1, 2].filter(i => v('cp-b' + i)).map(i => ({n: $('cp-n' + i).value.trim() || '小孩 ' + i, b: v('cp-b' + i)}));
+  const heads = ['年度', 'Age', '市值', 'Rate of Return', 'Revenue', 'Revenue spent', ...(withInt ? ['Interest'] : []), 'Revenue invest', 'Own funds invest', 'Total', 'Percentage', 'Borrow', 'Re-Invest', 'Total Borrow', ...kids.map(k => k.n + ' age')];
+  $('cp-tbl').tHead.innerHTML = '<tr>' + heads.map(h => `<th>${esc(h)}</th>`).join('') + '</tr>';
+  const m = x => Math.round(x) ? fmt(x) : '-', hit = rows.find(x => x.mv >= goal);
+  $('cp-tbl').tBodies[0].innerHTML = rows.map(x => {
+    const c = [x.y, x.age ?? '-', m(x.mv), x.r.toFixed(x.r * 100 % 1 ? 3 : 2), m(x.rev), m(x.spent), ...(withInt ? [m(x.interest)] : []), m(x.inv), m(x.H), m(x.total), +x.pc.toFixed(3), m(x.bor), m(x.bor), m(x.debt), ...kids.map(k => x.y >= k.b ? x.y - k.b : '-')];
+    const ti = withInt ? 9 : 8;
+    return `<tr class='${x.retireYear ? 'retire ' : ''}${x === hit ? 'goal' : ''}'>` + c.map((q, i) => `<td${i === ti ? " class='total'" : ''}>${q}</td>`).join('') + '</tr>'; }).join('');
+  const at = x => `${x.y} 年${x.age != null ? `（${x.age} 歲）` : ''}`, R = rows.find(x => x.retireYear), z = rows.at(-1);
+  $('cp-sum').innerHTML = (hit ? `市值在 <b>${at(hit)}</b>年初達到 ${big(goal)}，當時累計借款 ${big(hit === rows[0] ? hit.debt - hit.bor : rows[rows.indexOf(hit) - 1].debt)}。` : `到 ${at(z)}市值還沒到 ${big(goal)}。`)
+    + (R ? `${at(R)}是最後一年投入，年底 Total ${big(R.total)}、累計借款 ${big(R.debt)}。` : '')
+    + (v('cp-by') ? '' : '<br><span class="danger">填入出生年後，才會顯示年齡並從退休隔年起扣花費。</span>');
+  const sum = a => a.reduce((t, x) => t + x.interest, 0), till = R ? rows.slice(0, rows.indexOf(R) + 1) : rows;
+  $('cp-note').innerHTML = `粉紅底是退休年，綠底是市值首次達到目標的年度。借款只借不還。`
+    + (withInt ? `已用 ${pct(P.rate * 100, 2)} 計息，從 Revenue invest 扣除。` : `<b>這張表沒有扣質借利息</b>：以 ${pct(P.rate * 100, 2)} 計，${rows[0].y} 年約 ${big(rows[0].interest)}，到 ${till.at(-1).y} 年累計約 ${big(sum(till))}。勾選「扣除質借利息」可看差別。`);
+}
 
 function render() {
   const P = params(), S = sim(P), R = replay(P), h = S.hit[P.basis], M = P.E + P.O;
@@ -343,10 +420,11 @@ async function save(btn) {
   btn.disabled = true;
   try {
     const q = Object.fromEntries(IDS.map(id => [id, $(id).value])); q.caps = JSON.stringify(cap);
+    for (const id of CP) q[id] = $(id).type === 'checkbox' ? ($(id).checked ? '1' : '0') : $(id).value;
     const r = await fetch('/api/life/retire/settings', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(q)});
     if (!r.ok) throw new Error('HTTP ' + r.status);
-    $('msg').textContent = '已儲存';
-  } catch (e) { $('msg').textContent = '儲存失敗：' + e.message; }
+    $('msg').textContent = $('cp-msg').textContent = '已儲存';
+  } catch (e) { $('msg').textContent = $('cp-msg').textContent = '儲存失敗：' + e.message; }
   btn.disabled = false;
 }
 let rz; addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(() => D && $('app').style.display !== 'none' && render(), 150); });
