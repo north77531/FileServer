@@ -1,7 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
-public static class WorkLogModule
+public static partial class WorkLogModule
 {
     static readonly string DataDir = Environment.GetEnvironmentVariable("DATA_DIR") ?? Path.Combine(AppContext.BaseDirectory, "data");
     static readonly string LogsFile = Path.Combine(DataDir, "work_logs.json");
@@ -60,6 +60,8 @@ public static class WorkLogModule
         app.MapGet("/work/log/add", AddLogPage);
         app.MapGet("/work/log/{id}/edit", EditLogPage);
         app.MapGet("/work/dashboard", DashboardPage);
+        app.MapGet("/work/kpi", KpiPage);
+        app.MapPut("/api/worklog/kpi", SaveKpi);
 
         app.MapPost("/api/worklog", AddLog);
         app.MapPut("/api/worklog/{id}", UpdateLog);
@@ -143,7 +145,7 @@ public static class WorkLogModule
 
         string E(string? s) => System.Net.WebUtility.HtmlEncode(s ?? "");
         var rows = logs.Count == 0
-            ? "<tr><td colspan='20' style='text-align:center;padding:30px;color:#999'>尚無工作紀錄</td></tr>"
+            ? "<tr><td colspan='21' style='text-align:center;padding:30px;color:#999'>尚無工作紀錄</td></tr>"
             : string.Join("", logs.Select(l => $@"<tr data-id='{l.Id}'>
   <td>{l.PlanStartDate}</td>
   <td>{E(l.Project)}</td>
@@ -164,11 +166,12 @@ public static class WorkLogModule
   <td>{E(l.RequestIssuer)}</td>
   <td style='text-align:right;font-weight:600'>{l.Minutes:N0}</td>
   <td>{E(l.CreatedAt)}</td>
-  <td><div class='actions'>
+  <td><div class='actions' style='flex-wrap:nowrap;white-space:nowrap'>
     <a href='/work/log/{l.Id}/edit' class='btn btn-sm btn-outline'>編輯</a>
     <a href='/work/log/add?copy={l.Id}' class='btn btn-sm btn-outline'>複製</a>
     <button class='btn btn-danger btn-sm' onclick='del(""{l.Id}"")'>刪除</button>
   </div></td>
+  <td><span class='tag' style='white-space:nowrap'>{TypeDef(TypeOf(l)).Label}</span></td>
 </tr>"));
 
         var fullLogsJson = JsonSerializer.Serialize(
@@ -204,13 +207,13 @@ public static class WorkLogModule
 <div class='table-wrap'>
 <table id='log-table'>
 <thead><tr>
-  <th>日期</th><th>Project</th><th>Issue Type</th><th>Summary</th><th>Epic Name</th><th>Epic Category</th><th>IT Platform</th><th>Module</th><th>Requirement ID</th><th>Jira Issue</th><th>Benefit Description</th><th>Labels</th><th>Description</th><th>Linked Issue</th><th>Issue</th><th>ITPM</th><th>Request Issuer</th><th style='text-align:right'>耗時(分)</th><th>建立時間</th><th></th>
+  <th>日期</th><th>Project</th><th>Issue Type</th><th>Summary</th><th>Epic Name</th><th>Epic Category</th><th>IT Platform</th><th>Module</th><th>Requirement ID</th><th>Jira Issue</th><th>Benefit Description</th><th>Labels</th><th>Description</th><th>Linked Issue</th><th>Issue</th><th>ITPM</th><th>Request Issuer</th><th style='text-align:right'>耗時(分)</th><th>建立時間</th><th></th><th>KPI類型</th>
 </tr></thead>
 <tbody>{rows}</tbody>
 <tfoot><tr>
   <td>篩選合計</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>
   <td style='text-align:right;font-weight:600' id='tf-min'>{totalMin:N0}</td>
-  <td></td><td></td>
+  <td></td><td></td><td></td>
 </tr></tfoot>
 </table>
 </div>
@@ -400,7 +403,7 @@ setupColumns('log-table', 'worklog-log', {{
   defaultHidden: [1, 2, 5, 6, 10, 12, 13, 14, 15, 16, 18]
 }});
 const logTable = initTable('log-table', {{
-  cols: 20,
+  cols: 21,
   noFilter: [17, 19],
   sumCols: [{{col: 17, id: 'tf-min'}}],
   extraFilter: dateExtraFilter,
@@ -839,7 +842,7 @@ renderContribPie();
         WorkLog? src = string.IsNullOrEmpty(copyId) ? null : LoadLogs().FirstOrDefault(l => l.Id == copyId);
         var copyMode = src != null;
 
-        var body = FormHtml(src, copyMode);
+        var body = FormHtml(src, copyMode, ctx.Request.Query["type"].ToString() is { Length: > 0 } t ? t : null);
         ctx.Response.ContentType = "text/html; charset=utf-8";
         await ctx.Response.WriteAsync(SharedLayout.Page(copyMode ? "複製新增工作紀錄" : "新增工作紀錄", "work", "logadd", body));
     }
@@ -854,371 +857,12 @@ renderContribPie();
         await ctx.Response.WriteAsync(SharedLayout.Page("編輯工作紀錄", "work", "log", body));
     }
 
-    // ── Shared form (新增 / 編輯共用) ────────────────────────────────────────
-
-    // 預設 Description 內容（新增時自動帶入）
-    const string DefDescription = "[ITCYTER]";
-
-    static string FormHtml(WorkLog? log, bool copyMode = false)
-    {
-        // edit：真正的編輯既有紀錄；prefill：帶入既有紀錄資料（編輯或複製新增皆是）
-        bool edit = log != null && !copyMode;
-        bool prefill = log != null;
-        string V(string? s) => System.Net.WebUtility.HtmlEncode(s ?? "");
-
-        string Opts(string[] options, string selected) => string.Join("", options.Select(o =>
-            $"<option value='{V(o)}'{(o == selected ? " selected" : "")}>{V(o)}</option>"));
-
-        var project = prefill ? log!.Project : DefProject;
-        var issueType = prefill ? log!.IssueType : DefIssueType;
-        var summarySel = prefill ? log!.Summary : SummaryOptions[0];
-        var epicName = prefill ? log!.EpicName : "";
-        var epicCatSel = prefill ? log!.EpicCategory : DefEpicCategory;
-        var itPlatform = prefill ? log!.ItPlatform : DefItPlatform;
-        var moduleSel = prefill ? log!.Module : DefModule;
-        var requirementId = prefill ? log!.RequirementId : "";
-        var jiraIssue = prefill ? log!.JiraIssue : "";
-        var benefit = prefill ? log!.BenefitDescription : "";
-        var labels = prefill ? log!.Labels : "";
-        var description = prefill ? log!.Description : DefDescription;
-        var linkedIssue = prefill ? log!.LinkedIssue : DefLinkedIssue;
-        var issue = prefill ? log!.Issue : DefIssue;
-        var itpm = prefill ? log!.Itpm : DefItpm;
-        var requestIssuer = prefill ? log!.RequestIssuer : "";
-        // 複製新增時：Plan Start Date 預設帶入今天、耗時歸零（視為新的工作），僅編輯沿用原值；一般新增則留白
-        var planStart = edit ? log!.PlanStartDate : (copyMode ? DateTime.Today.ToString("yyyy-MM-dd") : "");
-        var minutes = edit ? log!.Minutes : 0;
-
-        var heading = edit ? "✏️ 編輯工作紀錄" : (copyMode ? "📋 複製新增工作紀錄" : "📝 新增工作紀錄");
-        var submitLabel = edit ? "儲存變更" : "確認新增";
-        var apiUrl = edit ? $"/api/worklog/{log!.Id}" : "/api/worklog";
-        var apiMethod = edit ? "PUT" : "POST";
-
-        return $@"
-<div>
-  <a href='/work/log' style='color:#888;font-size:.88rem;text-decoration:none'>← 返回工作紀錄</a>
-  <h1 style='margin:4px 0 20px'>{heading}</h1>
-</div>
-<div class='form-card' style='max-width:760px'>
-<div id='msg'></div>
-
-<div class='row3'>
-  <div class='field'><label>Project</label><input id='project' value='{V(project)}'></div>
-  <div class='field'><label>Issue Type</label><input id='issueType' value='{V(issueType)}'></div>
-  <div class='field'><label>Summary</label><select id='summary'>{Opts(SummaryOptions, summarySel)}</select></div>
-</div>
-
-<div class='row2'>
-  <div class='field'><label>Epic Name</label>
-    <div class='combo' id='epicNameCombo'>
-      <input id='epicName' autocomplete='off' value='{V(epicName)}' placeholder='本次工作主題，可選也可自行輸入'>
-      <div class='combo-panel' id='epicNamePanel'></div>
-    </div>
-  </div>
-  <div class='field'><label>Epic Category</label><select id='epicCategory'>{Opts(EpicCategoryOptions, epicCatSel)}</select></div>
-</div>
-
-<div class='row3'>
-  <div class='field'><label>IT Platform</label><input id='itPlatform' value='{V(itPlatform)}'></div>
-  <div class='field'><label>Module</label><select id='module'>{Opts(ModuleOptions, moduleSel)}</select></div>
-  <div class='field'><label>Requirement ID</label><input id='requirementId' value='{V(requirementId)}'></div>
-</div>
-
-<div class='field'><label>Jira Issue 單號</label><input id='jiraIssue' value='{V(jiraIssue)}' placeholder='例如 CIPR-1234'></div>
-<div class='field'><label>Benefit Description</label><input id='benefitDescription' value='{V(benefit)}' placeholder='效益說明'></div>
-<div class='field'><label>Labels（SAP TCODE）</label>
-  <div class='combo' id='labelsCombo'>
-    <input id='labels' autocomplete='off' value='{V(labels)}' placeholder='如：ME21N、VA01，可選也可自行輸入'>
-    <div class='combo-panel' id='labelsPanel'></div>
-  </div>
-</div>
-<div class='field'><label>Description</label><textarea id='description' rows='3' placeholder='工作內容描述'>{V(description)}</textarea></div>
-
-<div class='row3'>
-  <div class='field'><label>Linked Issue</label><input id='linkedIssue' value='{V(linkedIssue)}'></div>
-  <div class='field'><label>Issue</label><input id='issue' value='{V(issue)}'></div>
-  <div class='field'><label>ITPM</label><input id='itpm' value='{V(itpm)}'></div>
-</div>
-
-<div class='row2'>
-  <div class='field'><label>Request Issuer</label>
-    <div class='combo' id='requestIssuerCombo'>
-      <input id='requestIssuer' autocomplete='off' value='{V(requestIssuer)}' placeholder='需求提出者'>
-      <div class='combo-panel' id='requestIssuerPanel'></div>
-    </div>
-  </div>
-  <div class='field'><label>Plan Start Date</label><input type='date' id='planStartDate' value='{V(planStart)}'></div>
-</div>
-
-<div class='field'>
-  <label>耗時（分鐘）</label>
-  <div style='display:flex;gap:12px;align-items:center;flex-wrap:wrap'>
-    <input type='number' id='minutes' value='{minutes}' min='0' style='width:120px'>
-    <button type='button' class='btn btn-sm' id='timerBtn' onclick='toggleTimer()'>▶ 開始計時</button>
-    <button type='button' class='btn btn-sm' id='continueBtn' style='display:none' onclick='continueTimer()'>▶ 繼續計時</button>
-    <span id='timerDisplay' style='font-family:monospace;font-size:1.1rem;color:#0055cc;font-weight:600'>00:00:00</span>
-    <button type='button' class='btn btn-sm btn-outline' onclick='resetTimer()'>歸零</button>
-  </div>
-  <div style='color:#999;font-size:.78rem;margin-top:4px'>按「開始計時」開始工作，「結束計時」後自動累加分鐘數；可多段累計，也可手動微調。</div>
-</div>
-
-<div class='field'>
-  <label>建立資料夾</label>
-  <div style='display:flex;gap:8px;align-items:center;flex-wrap:wrap'>
-    <input id='folderBasePath' placeholder='指定路徑，例如 D:\WorkDocs 或 \\server\share' style='flex:1;min-width:220px'>
-    <button type='button' class='btn btn-sm btn-outline' id='createFolderBtn' onclick='createFolder()'>📁 建立資料夾</button>
-  </div>
-  <div style='color:#999;font-size:.78rem;margin-top:4px'>會在上方路徑下建立「Requirement ID Request Issuer Description」子資料夾（瀏覽器會記住此路徑）。</div>
-  <div id='folderMsg' style='font-size:.85rem;margin-top:6px'></div>
-</div>
-
-<div class='actions' style='margin-top:8px'>
-  <button class='btn' onclick='submit()'>{submitLabel}</button>
-  <a href='/work/log' class='btn btn-outline'>取消</a>
-</div>
-</div>
-<script>
-{(edit ? "// 編輯時沿用該紀錄原本的 Plan Start Date" : @"
-// 新增（含複製）紀錄時，Plan Start Date 預設帶入今天日期；使用者仍可自行清除或修改
-if (!document.getElementById('planStartDate').value)
-  document.getElementById('planStartDate').value = new Date().toLocaleDateString('sv-SE');
-")}
-
-// 自由輸入下拉選單（Epic Name／Labels／Request Issuer）：可自行輸入新值，也可從選單挑選或刪除既有選項
-function initCombo(inputId, panelId, deleteField) {{
-  const inp = document.getElementById(inputId), panel = document.getElementById(panelId);
-  let options = [];
-
-  function render(filterText) {{
-    const q = (filterText || '').trim().toLowerCase();
-    const filtered = options.filter(o => !q || o.toLowerCase().indexOf(q) >= 0);
-    panel.innerHTML = '';
-    if (filtered.length === 0) {{ panel.classList.remove('open'); return; }}
-    for (const o of filtered) {{
-      const row = document.createElement('div');
-      row.className = 'combo-option';
-      const txt = document.createElement('span');
-      txt.className = 'combo-option-text';
-      txt.textContent = o;
-      txt.addEventListener('mousedown', e => {{
-        e.preventDefault();
-        inp.value = o;
-        inp.dispatchEvent(new Event('change', {{ bubbles: true }}));
-        closePanel();
-      }});
-      row.appendChild(txt);
-      const del = document.createElement('span');
-      del.className = 'combo-option-del';
-      del.textContent = '✕';
-      del.title = '刪除此選項';
-      del.addEventListener('mousedown', async e => {{
-        e.preventDefault();
-        e.stopPropagation();
-        if (!confirm('確定刪除下拉選項「' + o + '」？（不會刪除已使用此值的既有紀錄）')) return;
-        try {{
-          const r = await fetch('/api/worklog/options?field=' + encodeURIComponent(deleteField) + '&value=' + encodeURIComponent(o), {{ method: 'DELETE' }});
-          if (r.ok) {{ options = options.filter(x => x !== o); render(inp.value); }}
-          else alert('刪除失敗');
-        }} catch (err) {{ alert('刪除失敗：' + err.message); }}
-      }});
-      row.appendChild(del);
-      panel.appendChild(row);
-    }}
-    panel.classList.add('open');
-  }}
-  function closePanel() {{ panel.classList.remove('open'); }}
-
-  inp.addEventListener('focus', () => render(inp.value));
-  inp.addEventListener('input', () => render(inp.value));
-  inp.addEventListener('blur', () => setTimeout(closePanel, 150));
-
-  return {{
-    setOptions(list) {{ options = list.slice(); }},
-    addOption(v) {{ if (v && options.indexOf(v) === -1) options.push(v); }}
-  }};
-}}
-const comboEpicName = initCombo('epicName', 'epicNamePanel', 'epicNames');
-const comboLabels = initCombo('labels', 'labelsPanel', 'labels');
-const comboRequestIssuer = initCombo('requestIssuer', 'requestIssuerPanel', 'issuers');
-fetch('/api/worklog/options').then(r => r.json()).then(opts => {{
-  comboEpicName.setOptions(opts.epicNames);
-  comboLabels.setOptions(opts.labels);
-  comboRequestIssuer.setOptions(opts.issuers);
-}});
-
-// Epic Name 特定值時，自動帶入相關欄位
-document.getElementById('epicName').addEventListener('change', function() {{
-  const v = this.value.trim();
-  comboEpicName.addOption(v);
-  if (v === '{V(Ds4xEpicName)}') {{
-    document.getElementById('linkedIssue').value = '{V(Ds4xLinkedIssue)}';
-    document.getElementById('issue').value = '{V(Ds4xIssue)}';
-    document.getElementById('requestIssuer').value = '{V(Ds4xRequestIssuer)}';
-  }} else if (v === '{V(CustomerTagEpicName)}') {{
-    document.getElementById('module').value = '{V(CustomerTagModule)}';
-  }}
-}});
-document.getElementById('labels').addEventListener('change', function() {{ comboLabels.addOption(this.value.trim()); }});
-document.getElementById('requestIssuer').addEventListener('change', function() {{ comboRequestIssuer.addOption(this.value.trim()); }});
-
-// Summary 連動 Linked Issue / Issue / Issue Type / Epic Category
-document.getElementById('summary').addEventListener('change', function() {{
-  if (this.value === 'Change Requests') {{
-    document.getElementById('linkedIssue').value = '{V(DefLinkedIssue)}';
-    document.getElementById('issue').value = '{V(DefIssue)}';
-    document.getElementById('issueType').value = '{V(DefIssueType)}';
-    document.getElementById('epicCategory').value = 'Request';
-  }} else {{
-    document.getElementById('linkedIssue').value = '';
-    document.getElementById('issue').value = '';
-    document.getElementById('issueType').value = 'Other';
-    if (this.value === 'Issue Solving') document.getElementById('epicCategory').value = 'Issue';
-    else if (this.value === 'Operation Tickets') {{
-      const epicInput = document.getElementById('epicName');
-      epicInput.value = 'AUTH';
-      epicInput.dispatchEvent(new Event('change', {{ bubbles: true }}));
-    }}
-  }}
-}});
-
-// ── 計時器 ──
-let timerStart = null, accumulatedMs = (parseInt(document.getElementById('minutes').value) || 0) * 60000, tick = null;
-if (accumulatedMs > 0) {{
-  document.getElementById('timerDisplay').textContent = fmt(accumulatedMs);
-  document.getElementById('continueBtn').style.display = 'inline-block';
-}}
-function fmt(ms) {{
-  const s = Math.floor(ms/1000);
-  const h = String(Math.floor(s/3600)).padStart(2,'0');
-  const m = String(Math.floor(s%3600/60)).padStart(2,'0');
-  const ss = String(s%60).padStart(2,'0');
-  return h+':'+m+':'+ss;
-}}
-function refresh() {{
-  const cur = accumulatedMs + (timerStart ? Date.now()-timerStart : 0);
-  document.getElementById('timerDisplay').textContent = fmt(cur);
-  document.getElementById('minutes').value = Math.round(cur/60000);
-}}
-function toggleTimer() {{
-  const btn = document.getElementById('timerBtn');
-  if (timerStart === null) {{
-    timerStart = Date.now();
-    btn.textContent = '⏹ 結束計時';
-    btn.classList.add('btn-danger');
-    document.getElementById('continueBtn').style.display = 'none';
-    tick = setInterval(refresh, 1000);
-    refresh();
-  }} else {{
-    accumulatedMs += Date.now() - timerStart;
-    timerStart = null;
-    clearInterval(tick);
-    btn.textContent = '▶ 開始計時';
-    btn.classList.remove('btn-danger');
-    document.getElementById('continueBtn').style.display = accumulatedMs > 0 ? 'inline-block' : 'none';
-    refresh();
-  }}
-}}
-function continueTimer() {{
-  if (timerStart !== null) return;
-  timerStart = Date.now();
-  const btn = document.getElementById('timerBtn');
-  btn.textContent = '⏹ 結束計時';
-  btn.classList.add('btn-danger');
-  document.getElementById('continueBtn').style.display = 'none';
-  tick = setInterval(refresh, 1000);
-  refresh();
-}}
-function resetTimer() {{
-  if (timerStart !== null) {{ clearInterval(tick); timerStart = null;
-    document.getElementById('timerBtn').textContent = '▶ 開始計時';
-    document.getElementById('timerBtn').classList.remove('btn-danger'); }}
-  accumulatedMs = 0;
-  document.getElementById('continueBtn').style.display = 'none';
-  document.getElementById('timerDisplay').textContent = '00:00:00';
-  document.getElementById('minutes').value = 0;
-}}
-
-{(edit ? "" : "toggleTimer(); // 新增紀錄時自動開始計時")}
-
-async function submit() {{
-  if (timerStart !== null) toggleTimer(); // 送出前自動停止計時
-  const req = {{
-    project: document.getElementById('project').value.trim(),
-    issueType: document.getElementById('issueType').value.trim(),
-    summary: document.getElementById('summary').value,
-    epicName: document.getElementById('epicName').value.trim(),
-    epicCategory: document.getElementById('epicCategory').value,
-    itPlatform: document.getElementById('itPlatform').value.trim(),
-    module: document.getElementById('module').value,
-    requirementId: document.getElementById('requirementId').value.trim(),
-    jiraIssue: document.getElementById('jiraIssue').value.trim(),
-    benefitDescription: document.getElementById('benefitDescription').value.trim(),
-    labels: document.getElementById('labels').value.trim(),
-    description: document.getElementById('description').value.trim(),
-    linkedIssue: document.getElementById('linkedIssue').value.trim(),
-    issue: document.getElementById('issue').value.trim(),
-    itpm: document.getElementById('itpm').value.trim(),
-    requestIssuer: document.getElementById('requestIssuer').value.trim(),
-    planStartDate: document.getElementById('planStartDate').value,
-    minutes: parseInt(document.getElementById('minutes').value) || 0
-  }};
-  if (!req.epicName) {{ showMsg('請填寫 Epic Name', 'err'); return; }}
-  const r = await fetch('{apiUrl}', {{method:'{apiMethod}', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify(req)}});
-  if (r.ok) {{ showMsg('✓ 已儲存！', 'ok'); setTimeout(() => location.href='/work/log', 1000); }}
-  else {{ const t = await r.text(); showMsg(t || '儲存失敗', 'err'); }}
-}}
-function showMsg(m,t){{document.getElementById('msg').innerHTML=`<div class='alert ${{t}}'>${{m}}</div>`;}}
-
-// ── 建立資料夾（路徑瀏覽器記住，資料夾名稱＝Requirement ID／Request Issuer／Description）──
-document.getElementById('folderBasePath').value = localStorage.getItem('workLogFolderBasePath') || '';
-function showFolderMsg(m, ok) {{
-  const el = document.getElementById('folderMsg');
-  el.textContent = m;
-  el.style.color = ok ? '#1e7e34' : '#c0392b';
-}}
-async function createFolder() {{
-  const basePath = document.getElementById('folderBasePath').value.trim();
-  if (!basePath) {{ showFolderMsg('請先輸入資料夾建立路徑', false); return; }}
-  localStorage.setItem('workLogFolderBasePath', basePath);
-
-  const folderName = [
-    document.getElementById('requirementId').value.trim(),
-    document.getElementById('requestIssuer').value.trim(),
-    document.getElementById('description').value.trim()
-  ].filter(Boolean).join(' ');
-  if (!folderName) {{ showFolderMsg('請至少填寫 Requirement ID、Request Issuer 或 Description 其中一項', false); return; }}
-
-  const btn = document.getElementById('createFolderBtn');
-  const oldText = btn.textContent;
-  btn.disabled = true; btn.textContent = '建立中...';
-  showFolderMsg('', true);
-  try {{
-    const r = await fetch('/api/worklog/create-folder', {{
-      method: 'POST', headers: {{'Content-Type':'application/json'}},
-      body: JSON.stringify({{ basePath, folderName }})
-    }});
-    if (r.ok) {{
-      const data = await r.json();
-      showFolderMsg('✓ 已建立資料夾：' + data.path, true);
-    }} else {{
-      const t = await r.text();
-      showFolderMsg(t || ('建立資料夾失敗（HTTP ' + r.status + '）'), false);
-    }}
-  }} catch (err) {{
-    showFolderMsg('建立資料夾失敗：無法連線到伺服器（' + err.message + '）', false);
-  }} finally {{
-    btn.disabled = false; btn.textContent = oldText;
-  }}
-}}
-</script>";
-    }
-
     // ── API handlers ──────────────────────────────────────────────────────
 
     static IResult AddLog(WorkLogRequest req)
     {
-        if (string.IsNullOrWhiteSpace(req.EpicName))
-            return Results.BadRequest("請填寫 Epic Name");
+        (var error, req) = Normalize(req);
+        if (error != null) return Results.BadRequest(error);
 
         var log = new WorkLog(
             Guid.NewGuid().ToString("N")[..8],
@@ -1228,7 +872,8 @@ async function createFolder() {{
             req.BenefitDescription ?? "", req.Labels ?? "", req.Description ?? "", req.LinkedIssue ?? "",
             req.Issue ?? "", req.Itpm ?? "", req.RequestIssuer ?? "",
             req.PlanStartDate ?? "", req.Minutes,
-            DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+            req.KpiType, req.Done, req.DueDate, req.Score, req.Violation, req.LearnKind);
 
         var logs = LoadLogs();
         logs.Add(log);
@@ -1239,8 +884,8 @@ async function createFolder() {{
 
     static IResult UpdateLog(string id, WorkLogRequest req)
     {
-        if (string.IsNullOrWhiteSpace(req.EpicName))
-            return Results.BadRequest("請填寫 Epic Name");
+        (var error, req) = Normalize(req);
+        if (error != null) return Results.BadRequest(error);
 
         var logs = LoadLogs();
         var idx = logs.FindIndex(l => l.Id == id);
@@ -1254,7 +899,9 @@ async function createFolder() {{
             BenefitDescription = req.BenefitDescription ?? "",
             Labels = req.Labels ?? "", Description = req.Description ?? "", LinkedIssue = req.LinkedIssue ?? "",
             Issue = req.Issue ?? "", Itpm = req.Itpm ?? "", RequestIssuer = req.RequestIssuer ?? "",
-            PlanStartDate = req.PlanStartDate ?? "", Minutes = req.Minutes
+            PlanStartDate = req.PlanStartDate ?? "", Minutes = req.Minutes,
+            KpiType = req.KpiType, Done = req.Done, DueDate = req.DueDate, Score = req.Score,
+            Violation = req.Violation, LearnKind = req.LearnKind
         };
         SaveLogs(logs);
         TrackFieldOptions(req);
@@ -1411,7 +1058,8 @@ async function createFolder() {{
             opts[key].Add(value);
             changed = true;
         }
-        Add("epicNames", req.EpicName);
+        // 自動產生的主題不放進下拉選單
+        if (req.EpicName != AutoEpic(req.KpiType, req.Description)) Add("epicNames", req.EpicName);
         Add("labels", req.Labels);
         Add("issuers", req.RequestIssuer);
         if (changed) SaveFieldOptions(opts);
@@ -1440,13 +1088,22 @@ public record WorkLog(
     [property: JsonPropertyName("requestIssuer")] string RequestIssuer,
     [property: JsonPropertyName("planStartDate")] string PlanStartDate,
     [property: JsonPropertyName("minutes")] int Minutes,
-    [property: JsonPropertyName("createdAt")] string CreatedAt);
+    [property: JsonPropertyName("createdAt")] string CreatedAt,
+    // 以下為 KPI 欄位，舊紀錄沒有這些值
+    [property: JsonPropertyName("kpiType")] string? KpiType = null,
+    [property: JsonPropertyName("done")] bool? Done = null,
+    [property: JsonPropertyName("dueDate")] string? DueDate = null,
+    [property: JsonPropertyName("score")] int? Score = null,
+    [property: JsonPropertyName("violation")] bool Violation = false,
+    [property: JsonPropertyName("learnKind")] string? LearnKind = null);
 
 public record WorkLogRequest(
     string? Project, string? IssueType, string? Summary, string EpicName,
     string? EpicCategory, string? ItPlatform, string? Module, string? RequirementId,
     string? JiraIssue,
     string? BenefitDescription, string? Labels, string? Description, string? LinkedIssue,
-    string? Issue, string? Itpm, string? RequestIssuer, string? PlanStartDate, int Minutes);
+    string? Issue, string? Itpm, string? RequestIssuer, string? PlanStartDate, int Minutes,
+    string? KpiType = null, bool? Done = null, string? DueDate = null, int? Score = null,
+    bool Violation = false, string? LearnKind = null);
 
 public record CreateFolderRequest(string BasePath, string FolderName);

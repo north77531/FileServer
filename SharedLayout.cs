@@ -47,6 +47,7 @@ public static class SharedLayout
             ("/work/log",       "工作紀錄", "log"),
             ("/work/log/add",   "新增紀錄", "logadd"),
             ("/work/dashboard", "Dashboard", "dashboard"),
+            ("/work/kpi",       "半年度 KPI", "kpi"),
         ],
     };
 
